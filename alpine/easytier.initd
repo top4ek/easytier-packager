@@ -1,0 +1,24 @@
+#!/sbin/openrc-run
+
+command=/usr/bin/easytier-core
+config=/etc/easytier/config.toml
+command_args="-c ${config}"
+command_background=yes
+pidfile=/run/easytier.pid
+directory=/etc/easytier
+
+depend() {
+    need net
+}
+
+start_pre() {
+    if [ ! -c /dev/net/tun ]; then
+        eerror "EasyTier requires /dev/net/tun"
+        return 1
+    fi
+    if [ ! -f "$config" ]; then
+        eerror "Create a private $config before starting EasyTier"
+        return 1
+    fi
+    "$command" --check-config -c "$config"
+}
