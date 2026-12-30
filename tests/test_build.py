@@ -102,7 +102,7 @@ class BuildTests(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
             return {m.name: (m, tf.extractfile(m).read() if m.isfile() else None) for m in tf.getmembers()}
 
-    def replace_tar_member(self, raw, name, replace=None, *, mode=None):
+    def replace_tar_member(self, raw, name, replace=None, **metadata):
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
             for member, (info, data) in self.read_tar(raw).items():
@@ -110,8 +110,8 @@ class BuildTests(unittest.TestCase):
                     if replace is not None:
                         data = replace(data)
                         info.size = len(data)
-                    if mode is not None:
-                        info.mode = mode
+                    for field, value in metadata.items():
+                        setattr(info, field, value)
                 archive.addfile(info, io.BytesIO(data) if data is not None else None)
         return buffer.getvalue()
 
@@ -433,6 +433,42 @@ class BuildTests(unittest.TestCase):
                 finally:
                     path.write_bytes(original)
                     sums.write_text(original_sums)
+
+    def test_publisher_rejects_unexpected_archive_owners_with_valid_checksums(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        sums = out / "SHA256SUMS"
+        original_sums = sums.read_text()
+        ipk_name = f"easytier_{VERSION}_mips-3.4.ipk"
+
+        for package, layer, member in (
+            (ipk_name, None, "./debian-binary"),
+            (ipk_name, "./control.tar.gz", "./postinst"),
+            (ipk_name, "./data.tar.gz", "./opt/bin"),
+            (UNIFI_NAME, None, "easytier.service"),
+        ):
+            path = out / package
+            original = path.read_bytes()
+            for field, value in (("uid", 1000), ("gid", 1000), ("uname", "builder"), ("gname", "builder")):
+                with self.subTest(package=package, layer=layer, member=member, field=field):
+                    metadata = {field: value}
+                    if layer is None:
+                        changed = self.replace_tar_member(original, member, **metadata)
+                    else:
+                        changed = self.replace_tar_member(
+                            original, layer, lambda raw: self.replace_tar_member(raw, member, **metadata))
+                    path.write_bytes(changed)
+                    sums.write_text(original_sums.replace(
+                        f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
+                    try:
+                        with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                            with self.assertRaisesRegex(buildmod.VerificationError, "unexpected tar ownership") as error:
+                                publish(TAG)
+                        self.assertIn(member, str(error.exception))
+                    finally:
+                        path.write_bytes(original)
+                        sums.write_text(original_sums)
 
     def test_publisher_rejects_mismatched_or_non_utf8_provenance(self):
         out = self.build()
