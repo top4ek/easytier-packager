@@ -98,6 +98,7 @@ class TestAlpine(unittest.TestCase):
         tun = Path("/dev/net/tun")
         secret = "local-integration-test-secret"
         upstream = Path(os.environ["EASYTIER_ALPINE_UPSTREAM"])
+        candidate = os.environ.get("EASYTIER_ALPINE_CANDIDATE_DIR")
 
         def run(*args, check=True):
             result = subprocess.run(args, timeout=15, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -123,12 +124,12 @@ class TestAlpine(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             apk = ("apk", "--network=no")
 
-            def package(revision):
-                dist = alpine.build(f"v2.7.2-{revision}", dist=Path(temp) / f"r{revision}", upstream=upstream)
+            def package(revision, dist):
+                alpine.build(f"v2.7.2-{revision}", dist=dist, upstream=upstream)
                 subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=dist, check=True)
                 return str(dist / f"easytier-2.7.2-r{revision}-x86_64.apk")
 
-            first = package(1)
+            first = package(1, Path(temp) / "r1")
             untrusted = run(*apk, "add", first, check=False)
             self.assertNotEqual(untrusted.returncode, 0)
             self.assertIn("UNTRUSTED", untrusted.stdout)
@@ -223,7 +224,8 @@ class TestAlpine(unittest.TestCase):
             for name in (client, beacon):
                 run("rc-service", name, "stop")
 
-            run(*apk, "add", "--allow-untrusted", package(2))
+            upgrade_dist = Path(candidate) if candidate else Path(temp) / "r2"
+            run(*apk, "add", "--allow-untrusted", package(2, upgrade_dist))
             run(*apk, "info", "--exists", "easytier=2.7.2-r2")
             self.assertEqual(getpwnam("easytier").pw_uid, user.pw_uid)
             self.assertEqual((etc.stat().st_gid, stat.S_IMODE(etc.stat().st_mode)), (group.gr_gid, 0o750))
@@ -234,6 +236,11 @@ class TestAlpine(unittest.TestCase):
                                  (0, group.gr_gid, 0o640))
             for name in (beacon, client):
                 self.assertEqual(os.readlink(init / name), "easytier")
+            for name, port in ((beacon, 15881), (client, 15882)):
+                run("rc-service", name, "start")
+                eventually(f"{name} RPC after upgrade", lambda: rpc_available(port))
+            for name in (client, beacon):
+                run("rc-service", name, "stop")
             run("rc-update", "del", client, "default")
             for path in init.glob("easytier.*"):
                 path.unlink()

@@ -54,37 +54,6 @@ jobs:
           compression-level: 0
           retention-days: 1
 
-  alpine:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Fetch and verify official Alpine test inputs
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 -c 'from pathlib import Path; import build; build.download_upstream("v2.7.2", Path("alpine-test-upstream"), arches=("x86_64",))'
-      - name: Test offline APK lifecycle on Alpine 3.24
-        run: |
-          docker build --tag easytier-alpine-test - <<'DOCKERFILE'
-          FROM alpine:3.24
-          RUN apk add --no-cache python3 openrc libcap-getcap iproute2-minimal
-          DOCKERFILE
-          if [[ ! -c /dev/net/tun ]]; then
-            sudo install -d /dev/net
-            sudo mknod -m 0666 /dev/net/tun c 10 200
-          fi
-          docker run --rm --init --network none --cap-add NET_ADMIN --device /dev/net/tun:/tmp/host-tun \
-            -v "$PWD:/repo:ro" -w /repo -e PYTHONDONTWRITEBYTECODE=1 \
-            -e EASYTIER_ALPINE_UPSTREAM=/repo/alpine-test-upstream easytier-alpine-test sh -ec '
-              mkdir -p /run/openrc
-              echo sysinit >/run/openrc/softlevel
-              printf "auto lo\niface lo inet loopback\n" >/etc/network/interfaces
-              exec python3 -m unittest discover -s tests -p test_alpine.py -v
-            '
-
   publish:
     needs: build
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.tag != ''
