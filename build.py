@@ -235,11 +235,11 @@ def _asset_sha256(asset: dict) -> str | None:
     return None
 
 
-def download_upstream(upstream_tag: str, dest: Path) -> Path:
+def download_upstream(upstream_tag: str, dest: Path, *, arches: tuple[str, ...] = UPSTREAM_ARCHES) -> Path:
     dest.mkdir(parents=True, exist_ok=True)
     release = _gh_json(["api", f"repos/{UPSTREAM_REPO}/releases/tags/{upstream_tag}"])
     assets = {asset.get("name"): asset for asset in release.get("assets", [])}
-    required = [f"easytier-linux-{arch}-{upstream_tag}.zip" for arch in UPSTREAM_ARCHES]
+    required = [f"easytier-linux-{arch}-{upstream_tag}.zip" for arch in arches]
 
     def fetch(name: str) -> Path:
         result = subprocess.run(
@@ -298,36 +298,42 @@ def _read_sha256sums(path: Path, error=BuildError) -> dict[str, str]:
     return sums
 
 
+def _read_upstream_archive(upstream_dir: Path, name: str, sums: dict[str, str]) -> tuple[dict[str, bytes], str]:
+    expected = sums.get(name)
+    if expected is None:
+        raise BuildError(f"upstream SHA256SUMS does not list {name}")
+    path = upstream_dir / name
+    if not path.is_file():
+        raise BuildError(f"missing upstream asset: {path}")
+    actual = _sha256_file(path)
+    if actual != expected:
+        raise BuildError(f"SHA-256 checksum mismatch for {name}: expected {expected}, got {actual}")
+    binaries: dict[str, bytes] = {}
+    try:
+        with zipfile.ZipFile(path) as archive:
+            for tool in ("easytier-core", "easytier-cli"):
+                members = [
+                    member for member in archive.namelist()
+                    if not member.endswith("/") and PurePosixPath(member).name == tool
+                ]
+                if len(members) != 1:
+                    raise BuildError(f"{name}: expected exactly one {tool}, found {len(members)}")
+                binaries[tool] = archive.read(members[0])
+    except zipfile.BadZipFile as exc:
+        raise BuildError(f"{name}: invalid zip archive: {exc}") from exc
+    return binaries, actual
+
+
 def _load_upstream_binaries(upstream_dir: Path, upstream_tag: str) -> tuple[dict[tuple[str, str], bytes], dict[str, str]]:
     sums = _read_sha256sums(upstream_dir / "SHA256SUMS")
     asset_digests: dict[str, str] = {}
     binaries: dict[tuple[str, str], bytes] = {}
     for upstream_arch in UPSTREAM_ARCHES:
         name = f"easytier-linux-{upstream_arch}-{upstream_tag}.zip"
-        expected = sums.get(name)
-        if expected is None:
-            raise BuildError(f"upstream SHA256SUMS does not list {name}")
-        zpath = upstream_dir / name
-        if not zpath.is_file():
-            raise BuildError(f"missing upstream asset: {zpath}")
-        actual = _sha256_file(zpath)
-        if actual != expected:
-            raise BuildError(f"SHA-256 checksum mismatch for {name}: expected {expected}, got {actual}")
-        asset_digests[name] = actual
-        try:
-            with zipfile.ZipFile(zpath) as archive:
-                for tool in ("easytier-core", "easytier-cli"):
-                    members = [
-                        member for member in archive.namelist()
-                        if not member.endswith("/") and PurePosixPath(member).name == tool
-                    ]
-                    if len(members) != 1:
-                        raise BuildError(f"{name}: expected exactly one {tool}, found {len(members)}")
-                    data = archive.read(members[0])
-                    _check_elf_arch(data, upstream_arch, f"{name}:{tool}")
-                    binaries[(upstream_arch, tool)] = data
-        except zipfile.BadZipFile as exc:
-            raise BuildError(f"{name}: invalid zip archive: {exc}") from exc
+        tools, asset_digests[name] = _read_upstream_archive(upstream_dir, name, sums)
+        for tool, data in tools.items():
+            _check_elf_arch(data, upstream_arch, f"{name}:{tool}")
+            binaries[(upstream_arch, tool)] = data
     sums_path = upstream_dir / "SHA256SUMS"
     asset_digests["SHA256SUMS"] = _sha256_file(sums_path)
     return binaries, asset_digests
@@ -486,6 +492,22 @@ def _check_output_dir(dist: Path) -> None:
             raise BuildError(f"output directory is not empty: {dist}")
 
 
+def _publish_stage(stage: Path, dist: Path) -> None:
+    dist.parent.mkdir(parents=True, exist_ok=True)
+    replacement = Path(tempfile.mkdtemp(prefix=".dist-", dir=dist.parent))
+    try:
+        for artifact in stage.iterdir():
+            shutil.copyfile(artifact, replacement / artifact.name)
+        os.chmod(replacement, 0o755)
+        _check_output_dir(dist)
+        if dist.exists():
+            dist.rmdir()
+        os.replace(replacement, dist)
+    except BaseException:
+        shutil.rmtree(replacement, ignore_errors=True)
+        raise
+
+
 def build(tag: str, *, root: Path = ROOT, dist: Path | None = None, upstream: Path | None = None) -> Path:
     root = Path(root)
     parse_tag(tag)
@@ -501,19 +523,7 @@ def build(tag: str, *, root: Path = ROOT, dist: Path | None = None, upstream: Pa
         stage.mkdir()
         _build_into(stage, tag, root, upstream_dir)
         verify(stage, tag)
-        dist.parent.mkdir(parents=True, exist_ok=True)
-        replacement = Path(tempfile.mkdtemp(prefix=".dist-", dir=dist.parent))
-        try:
-            for artifact in stage.iterdir():
-                shutil.copyfile(artifact, replacement / artifact.name)
-            os.chmod(replacement, 0o755)
-            _check_output_dir(dist)
-            if dist.exists():
-                dist.rmdir()
-            os.replace(replacement, dist)
-        except BaseException:
-            shutil.rmtree(replacement, ignore_errors=True)
-            raise
+        _publish_stage(stage, dist)
     return dist
 
 
