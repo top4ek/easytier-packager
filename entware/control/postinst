@@ -15,11 +15,7 @@ case "$et_action" in
                 et_error "upgrade: not restarting easytier; cannot secure config permissions"
                 exit 1
             }
-            if ! et_validate; then
-                et_error "upgrade: not restarting easytier; validation failed"
-                exit 1
-            fi
-            if ! et_start; then
+            if et_is_running && ! et_restart; then
                 et_error "upgrade: failed to restart easytier"
                 exit 1
             fi

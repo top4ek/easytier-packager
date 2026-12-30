@@ -7,6 +7,7 @@ ConditionPathExists=/dev/net/tun
 
 [Service]
 Type=simple
+ExecStartPre=/usr/bin/test -c /dev/net/tun
 ExecStartPre=/bin/sh -c 'exec /data/easytier/bin/easytier-core --check-config -c /data/easytier/config.toml >/dev/null 2>&1'
 ExecStart=/data/easytier/bin/easytier-core -c /data/easytier/config.toml
 WorkingDirectory=/data/easytier

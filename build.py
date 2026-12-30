@@ -620,8 +620,9 @@ def verify(directory: Path, tag: str) -> None:
         control_members = _read_tar_gz_bytes(_require_file(outer, "./control.tar.gz", name), f"{name}:control", VerificationError)
         _verify_common_members(control_members, f"{name}:control")
         for script in ("./postinst", "./prerm"):
-            if script not in control_members:
-                raise VerificationError(f"{name}: missing control script {script}")
+            _require_file(control_members, script, name)
+            if not control_members[script][1] & 0o100:
+                raise VerificationError(f"{name}: control script not executable: {script}")
         control_text = _require_file(control_members, "./control", name).decode()
         fields = {}
         for line in control_text.splitlines():
@@ -635,6 +636,7 @@ def verify(directory: Path, tag: str) -> None:
         for required in (
             "./opt/bin/easytier-core", "./opt/bin/easytier-cli",
             "./opt/etc/easytier/config.toml.example",
+            "./opt/etc/init.d/S99easytier", "./opt/share/easytier/service.sh",
             "./opt/share/licenses/easytier/EasyTier-LICENSE",
             "./opt/share/licenses/easytier/GPL-3.0",
             "./opt/share/licenses/easytier/NOTICE",
@@ -648,8 +650,9 @@ def verify(directory: Path, tag: str) -> None:
         _check_elf_arch(cli, upstream_arch, f"{name}:easytier-cli", VerificationError)
         if data_members["./opt/share/licenses/easytier/provenance.txt"][0] != provenance_bytes:
             raise VerificationError(f"{name}: embedded provenance mismatch")
-        if data_members["./opt/bin/easytier-core"][1] & 0o100 == 0 or data_members["./opt/bin/easytier-cli"][1] & 0o100 == 0:
-            raise VerificationError(f"{name}: binaries are not executable")
+        for path in ("./opt/bin/easytier-core", "./opt/bin/easytier-cli", "./opt/etc/init.d/S99easytier"):
+            if not data_members[path][1] & 0o100:
+                raise VerificationError(f"{name}: not executable: {path}")
 
     raw_unifi = (directory / unifi_name).read_bytes()
     if not raw_unifi.startswith(b"\x1f\x8b"):

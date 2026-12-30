@@ -26,8 +26,12 @@ def next_tag(upstream, releases, rebuild=False):
             return None
         if tuple(version) == target:
             revision = max(revision, number)
-    if not revision or rebuild:
-        return f'{upstream}-{revision + 1}'
+    candidate = f'{upstream}-{revision + 1}'
+    if not revision or rebuild or any(
+        r['draft'] and r['tag_name'] == candidate and r.get('name') == candidate
+        for r in releases
+    ):
+        return candidate
     return None
 
 

@@ -1,6 +1,5 @@
 #!/bin/sh
-# EasyTier opkg prerm: stop the service without deleting any user data.
-# On upgrade, remember whether it was running so postinst can restart only that instance.
+# Leave the running tunnel intact until opkg has installed the new files.
 
 et_root="${EASYTIER_ROOT:-}"
 et_root="${et_root%/}"
@@ -18,7 +17,6 @@ case "$et_action" in
                 et_error "cannot record upgrade state: $ET_UPGRADE_STATE"
                 exit 1
             fi
-            et_stop || exit $?
         else
             if ! rm -f "$ET_UPGRADE_STATE"; then
                 et_error "cannot clear upgrade state: $ET_UPGRADE_STATE"

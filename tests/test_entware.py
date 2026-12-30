@@ -302,11 +302,12 @@ class EntwareLifecycleTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("validation", result.stderr.lower())
         self.assertNotIn("SECRET", result.stdout + result.stderr)
-        self._assert_stopped()
+        self.assertEqual(self._assert_running(), pid)
 
         result = self._postinst("configure")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self._assert_stopped()
+        self.assertEqual(self._assert_running(), pid)
+        self._init("stop").check_returncode()
 
     def test_restart_replaces_running_process_and_refuses_invalid_config(self):
         self._enable()
@@ -343,8 +344,7 @@ class EntwareLifecycleTest(unittest.TestCase):
 
         result = self._prerm("upgrade")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self._assert_stopped()
-        self._wait_dead(pid1)
+        self.assertEqual(self._assert_running(), pid1)
         self.assertEqual(self.config.read_bytes(), before_config)
         self.assertEqual(user_file.read_text(), "keep-this-secret\n")
         self.assertTrue(self.enabled.exists())
@@ -353,6 +353,7 @@ class EntwareLifecycleTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         pid2 = self._assert_running()
         self.assertNotEqual(pid1, pid2)
+        self._wait_dead(pid1)
         self.assertEqual(self.config.read_bytes(), before_config)
         self.assertEqual(user_file.read_text(), "keep-this-secret\n")
         self.assertTrue(self.enabled.exists())
@@ -379,19 +380,20 @@ class EntwareLifecycleTest(unittest.TestCase):
 
         result = self._prerm("upgrade")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self._assert_stopped()
+        pid = self._assert_running()
 
         self.config.write_text("")
         result = self._postinst("configure")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("empty", result.stderr.lower())
         self.assertIn("upgrade", result.stderr.lower())
-        self._assert_stopped()
+        self.assertEqual(self._assert_running(), pid)
 
         self._write_config()
         result = self._postinst("configure")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self._assert_stopped()
+        self.assertEqual(self._assert_running(), pid)
+        self._init("stop").check_returncode()
 
     def test_failed_restart_validation_keeps_running_instance(self):
         self._enable()
