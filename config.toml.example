@@ -1,0 +1,26 @@
+# EasyTier example configuration.
+# Copy this file to the active configuration path and replace the placeholders:
+#   Entware:  /opt/etc/easytier/config.toml
+#   UniFi OS: /data/easytier/config.toml
+# No credentials or peers are active in this example.
+
+instance_name = "router"
+dhcp = false
+listeners = [
+    "tcp://0.0.0.0:11010",
+    "udp://0.0.0.0:11010",
+]
+exit_nodes = []
+rpc_portal = "127.0.0.1:15888"
+
+[network_identity]
+network_name = "REPLACE_WITH_NETWORK_NAME"
+network_secret = "REPLACE_WITH_NETWORK_SECRET"
+
+# Add only peers you control or trust; do not use public shared peers.
+# [[peer]]
+# uri = "tcp://YOUR_PEER_HOST:11010"
+
+[flags]
+default_protocol = "tcp"
+enable_encryption = true
