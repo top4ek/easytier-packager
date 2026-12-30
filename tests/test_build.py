@@ -334,6 +334,56 @@ class BuildTests(unittest.TestCase):
                 finally:
                     path.write_bytes(original)
 
+    def test_publisher_rejects_unexpected_archive_entries_with_valid_checksums(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        sums = out / "SHA256SUMS"
+        original_sums = sums.read_text()
+        ipk_name = f"easytier_{VERSION}_mips-3.4.ipk"
+
+        def append_entry(raw, name, is_dir):
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+                for info, payload in self.read_tar(raw).values():
+                    archive.addfile(info, io.BytesIO(payload) if payload is not None else None)
+                info = tarfile.TarInfo(name)
+                if is_dir:
+                    info.type = tarfile.DIRTYPE
+                    archive.addfile(info)
+                else:
+                    payload = b"unexpected packaging notes\n"
+                    info.size = len(payload)
+                    archive.addfile(info, io.BytesIO(payload))
+            return buffer.getvalue()
+
+        for package, layer, name, is_dir in (
+            (ipk_name, "./control.tar.gz", "./notes.txt", False),
+            (ipk_name, "./data.tar.gz", "./opt/share/easytier/notes.txt", False),
+            (ipk_name, "./data.tar.gz", "./opt/share/easytier-extra", True),
+            (UNIFI_NAME, None, "notes.txt", False),
+            (UNIFI_NAME, None, "extras", True),
+        ):
+            with self.subTest(package=package, layer=layer, name=name):
+                path = out / package
+                original = path.read_bytes()
+                if layer is None:
+                    changed = append_entry(original, name, is_dir)
+                else:
+                    changed = self.replace_tar_member(
+                        original, layer, lambda raw: append_entry(raw, name, is_dir))
+                path.write_bytes(changed)
+                sums.write_text(original_sums.replace(
+                    f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
+                try:
+                    with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                        with self.assertRaisesRegex(buildmod.VerificationError, "unexpected archive entry") as error:
+                            publish(TAG)
+                    self.assertIn(name, str(error.exception))
+                finally:
+                    path.write_bytes(original)
+                    sums.write_text(original_sums)
+
     def test_verify_rejects_bundled_license_that_disagrees_with_provenance(self):
         out = self.build()
         sums = out / "SHA256SUMS"

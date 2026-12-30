@@ -541,15 +541,18 @@ def _parse_provenance(text: str, error=VerificationError) -> dict[str, str]:
     return values
 
 
-def _verify_common_members(members: dict[str, tuple[bytes | None, int, bool, str]], label: str) -> None:
+def _verify_archive_layout(members: dict[str, tuple[bytes | None, int, bool, str]],
+                           files: tuple[str, ...], label: str) -> None:
     for name, (data, _mode, is_dir, _link) in members.items():
         if is_dir:
+            if any(path.startswith(name + "/") for path in files):
+                continue
+        elif data is not None and name in files:
             continue
-        basename = PurePosixPath(name).name
-        if basename == "config.toml":
-            raise VerificationError(f"{label}: live config.toml shipped")
-        if _is_readme(basename):
-            raise VerificationError(f"{label}: README shipped: {name}")
+        raise VerificationError(f"{label}: unexpected archive entry {name!r}")
+    for name in files:
+        if name not in members:
+            raise VerificationError(f"{label}: missing {name}")
 
 
 def _require_file(members: dict[str, tuple[bytes | None, int, bool, str]], name: str, label: str) -> bytes:
@@ -637,10 +640,10 @@ def verify(directory: Path, tag: str) -> None:
             raise VerificationError(f"{name}: unexpected outer entries {sorted(outer)}")
         if _require_file(outer, "./debian-binary", name) != b"2.0\n":
             raise VerificationError(f"{name}: bad debian-binary")
-        control_members = _read_tar_gz_bytes(_require_file(outer, "./control.tar.gz", name), f"{name}:control", VerificationError)
-        _verify_common_members(control_members, f"{name}:control")
+        control_label = f"{name}:control"
+        control_members = _read_tar_gz_bytes(_require_file(outer, "./control.tar.gz", name), control_label, VerificationError)
+        _verify_archive_layout(control_members, ("./control", "./postinst", "./prerm"), control_label)
         for script in ("./postinst", "./prerm"):
-            _require_file(control_members, script, name)
             if not control_members[script][1] & 0o100:
                 raise VerificationError(f"{name}: control script not executable: {script}")
         control_text = _require_file(control_members, "./control", name).decode()
@@ -651,13 +654,15 @@ def verify(directory: Path, tag: str) -> None:
                 fields[key.strip()] = value.strip()
         if fields.get("Package") != PACKAGE_NAME or fields.get("Version") != version or fields.get("Architecture") != arch:
             raise VerificationError(f"{name}: control metadata mismatch")
-        data_members = _read_tar_gz_bytes(_require_file(outer, "./data.tar.gz", name), f"{name}:data", VerificationError)
-        _verify_common_members(data_members, f"{name}:data")
-        for required in (
+        data_label = f"{name}:data"
+        data_members = _read_tar_gz_bytes(_require_file(outer, "./data.tar.gz", name), data_label, VerificationError)
+        license_prefix = "./opt/share/licenses/easytier"
+        _verify_archive_layout(data_members, (
             "./opt/bin/easytier-core", "./opt/bin/easytier-cli",
             "./opt/etc/init.d/S99easytier", "./opt/share/easytier/service.sh",
-        ):
-            _require_file(data_members, required, name)
+            "./opt/etc/easytier/config.toml.example", f"{license_prefix}/provenance.txt",
+            *(f"{license_prefix}/{license_name}" for license_name in _LICENSE_INPUTS),
+        ), data_label)
         examples[name] = _require_file(data_members, "./opt/etc/easytier/config.toml.example", name)
         core = _require_file(data_members, "./opt/bin/easytier-core", name)
         cli = _require_file(data_members, "./opt/bin/easytier-cli", name)
@@ -665,7 +670,7 @@ def verify(directory: Path, tag: str) -> None:
         _check_elf_arch(cli, upstream_arch, f"{name}:easytier-cli", VerificationError)
         if upstream_arch == unifi_upstream_arch:
             shared_binaries.update({"easytier-core": core, "easytier-cli": cli})
-        _verify_bundled_licenses(data_members, "./opt/share/licenses/easytier", name, provenance_bytes, values)
+        _verify_bundled_licenses(data_members, license_prefix, name, provenance_bytes, values)
         for path in ("./opt/bin/easytier-core", "./opt/bin/easytier-cli", "./opt/etc/init.d/S99easytier"):
             if not data_members[path][1] & 0o100:
                 raise VerificationError(f"{name}: not executable: {path}")
@@ -674,9 +679,11 @@ def verify(directory: Path, tag: str) -> None:
     if not raw_unifi.startswith(b"\x1f\x8b"):
         raise VerificationError(f"{unifi_name}: not a gzip tar archive")
     unifi = _read_tar_gz_bytes(raw_unifi, unifi_name, VerificationError)
-    _verify_common_members(unifi, unifi_name)
-    for required in ("install.sh", "easytier.service"):
-        _require_file(unifi, required, unifi_name)
+    _verify_archive_layout(unifi, (
+        "install.sh", "easytier.service", "config.toml.example",
+        "bin/easytier-core", "bin/easytier-cli", "licenses/provenance.txt",
+        *(f"licenses/{license_name}" for license_name in _LICENSE_INPUTS),
+    ), unifi_name)
     examples[unifi_name] = _require_file(unifi, "config.toml.example", unifi_name)
     for tool, entware_binary in shared_binaries.items():
         binary = _require_file(unifi, f"bin/{tool}", unifi_name)
