@@ -405,6 +405,35 @@ class BuildTests(unittest.TestCase):
                     with self.assertRaisesRegex(buildmod.VerificationError, error):
                         publish(TAG)
 
+    def test_publisher_rejects_ambiguous_ipk_control_with_valid_checksums(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        package = out / f"easytier_{VERSION}_mipsel-3.4.ipk"
+        sums = out / "SHA256SUMS"
+        original = package.read_bytes()
+        original_sums = sums.read_text()
+
+        for change, error in (
+            (lambda data: b"Version: 0.0.0-1\n" + data, "duplicate control field"),
+            (lambda data: data + b"pAcKaGe: other\n", "duplicate control field"),
+            (lambda data: data + b"\nPackage: easytier\n", "malformed control field"),
+            (lambda data: data + b"not a field\n", "malformed control field"),
+            (lambda data: data.replace(b"Architecture:", b"Architecture :"), "malformed control field"),
+            (lambda data: data + b"Notes: hidden\x00data\n", "malformed control field"),
+            (lambda data: data + b"Notes: \xff\n", "control metadata is not valid UTF-8"),
+        ):
+            with self.subTest(error=error, change=change):
+                changed = self.replace_tar_member(
+                    original, "./control.tar.gz", lambda data: self.replace_tar_member(data, "./control", change))
+                package.write_bytes(changed)
+                sums.write_text(original_sums.replace(
+                    f"{sha256(original)}  {package.name}", f"{sha256(changed)}  {package.name}"))
+                with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                    with self.assertRaisesRegex(buildmod.VerificationError, error) as rejected:
+                        publish(TAG)
+                self.assertIn(package.name, str(rejected.exception))
+
     def test_verify_rejects_bundled_license_that_disagrees_with_provenance(self):
         out = self.build()
         sums = out / "SHA256SUMS"
