@@ -541,26 +541,24 @@ def _parse_provenance(text: str, error=VerificationError) -> dict[str, str]:
     return values
 
 
+def _verify_mode(path: str, mode: int, expected: int, label: str) -> None:
+    if mode != expected:
+        raise VerificationError(f"{label}: {path}: expected mode {expected:04o}, got {mode:04o}")
+
+
 def _verify_archive_layout(members: dict[str, tuple[bytes | None, int, bool, str]],
-                           files: tuple[str, ...], label: str) -> None:
-    for name, (data, _mode, is_dir, _link) in members.items():
-        if is_dir:
-            if any(path.startswith(name + "/") for path in files):
-                continue
+                           files: tuple[str, ...], label: str, *,
+                           executables: tuple[str, ...] = ()) -> None:
+    for name, (data, mode, is_dir, _link) in members.items():
+        if is_dir and any(path.startswith(name + "/") for path in files):
+            _verify_mode(name, mode, 0o755, label)
         elif data is not None and name in files:
-            continue
-        raise VerificationError(f"{label}: unexpected archive entry {name!r}")
+            _verify_mode(name, mode, 0o755 if name in executables else 0o644, label)
+        else:
+            raise VerificationError(f"{label}: unexpected archive entry {name!r}")
     for name in files:
         if name not in members:
             raise VerificationError(f"{label}: missing {name}")
-
-
-def _verify_executable_modes(members: dict[str, tuple[bytes | None, int, bool, str]],
-                             paths: tuple[str, ...], label: str) -> None:
-    for path in paths:
-        mode = members[path][1]
-        if mode != 0o755:
-            raise VerificationError(f"{label}: {path}: expected mode 0755, got {mode:04o}")
 
 
 def _require_file(members: dict[str, tuple[bytes | None, int, bool, str]], name: str, label: str) -> bytes:
@@ -669,12 +667,14 @@ def verify(directory: Path, tag: str) -> None:
         expected_outer = ["./debian-binary", "./control.tar.gz", "./data.tar.gz"]
         if sorted(outer) != sorted(expected_outer):
             raise VerificationError(f"{name}: unexpected outer entries {sorted(outer)}")
+        for path in expected_outer:
+            _verify_mode(path, outer[path][1], 0o644, name)
         if _require_file(outer, "./debian-binary", name) != b"2.0\n":
             raise VerificationError(f"{name}: bad debian-binary")
         control_label = f"{name}:control"
         control_members = _read_tar_gz_bytes(_require_file(outer, "./control.tar.gz", name), control_label, VerificationError)
-        _verify_archive_layout(control_members, ("./control", "./postinst", "./prerm"), control_label)
-        _verify_executable_modes(control_members, ("./postinst", "./prerm"), control_label)
+        _verify_archive_layout(control_members, ("./control", "./postinst", "./prerm"), control_label,
+                               executables=("./postinst", "./prerm"))
         try:
             control_text = _require_file(control_members, "./control", name).decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -702,7 +702,10 @@ def verify(directory: Path, tag: str) -> None:
             "./opt/etc/init.d/S99easytier", "./opt/share/easytier/service.sh",
             "./opt/etc/easytier/config.toml.example", f"{license_prefix}/provenance.txt",
             *(f"{license_prefix}/{license_name}" for license_name in _LICENSE_INPUTS),
-        ), data_label)
+        ), data_label, executables=(
+            "./opt/bin/easytier-core", "./opt/bin/easytier-cli",
+            "./opt/etc/init.d/S99easytier", "./opt/share/easytier/service.sh",
+        ))
         examples[name] = _require_file(data_members, "./opt/etc/easytier/config.toml.example", name)
         core = _require_file(data_members, "./opt/bin/easytier-core", name)
         cli = _require_file(data_members, "./opt/bin/easytier-cli", name)
@@ -711,10 +714,6 @@ def verify(directory: Path, tag: str) -> None:
         if upstream_arch == unifi_upstream_arch:
             shared_binaries.update({"easytier-core": core, "easytier-cli": cli})
         _verify_bundled_licenses(data_members, license_prefix, name, provenance_bytes, values)
-        _verify_executable_modes(
-            data_members, ("./opt/bin/easytier-core", "./opt/bin/easytier-cli", "./opt/etc/init.d/S99easytier"),
-            data_label,
-        )
 
     raw_unifi = (directory / unifi_name).read_bytes()
     if not raw_unifi.startswith(b"\x1f\x8b"):
@@ -724,14 +723,13 @@ def verify(directory: Path, tag: str) -> None:
         "install.sh", "easytier.service", "config.toml.example",
         "bin/easytier-core", "bin/easytier-cli", "licenses/provenance.txt",
         *(f"licenses/{license_name}" for license_name in _LICENSE_INPUTS),
-    ), unifi_name)
+    ), unifi_name, executables=("install.sh", "bin/easytier-core", "bin/easytier-cli"))
     examples[unifi_name] = _require_file(unifi, "config.toml.example", unifi_name)
     for tool, entware_binary in shared_binaries.items():
         binary = _require_file(unifi, f"bin/{tool}", unifi_name)
         _check_elf_arch(binary, unifi_upstream_arch, f"{unifi_name}:{tool}", VerificationError)
         if binary != entware_binary:
             raise VerificationError(f"{unifi_name}: {tool} differs from the Entware AArch64 package")
-    _verify_executable_modes(unifi, ("install.sh", "bin/easytier-core", "bin/easytier-cli"), unifi_name)
     _verify_bundled_licenses(unifi, "licenses", unifi_name, provenance_bytes, values)
 
     remaining = iter(examples.items())
