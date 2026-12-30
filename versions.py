@@ -35,11 +35,24 @@ def next_tag(upstream, releases, rebuild=False):
     return None
 
 
-def releases():
-    pages = subprocess.check_output([
+def releases(*, timeout=None):
+    pages = json.loads(subprocess.check_output([
         'gh', 'api', 'repos/{owner}/{repo}/releases?per_page=100', '--paginate', '--slurp'
-    ])
-    return [release for page in json.loads(pages) for release in page]
+    ], timeout=timeout))
+    if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
+        raise ValueError('Malformed GitHub release pages')
+    result = []
+    for page in pages:
+        for release in page:
+            if (not isinstance(release, dict) or type(release.get('id')) is not int or
+                    release['id'] <= 0 or not isinstance(release.get('tag_name'), str) or
+                    type(release.get('draft')) is not bool or
+                    type(release.get('prerelease')) is not bool or
+                    'name' not in release or (release['name'] is not None and
+                                             not isinstance(release['name'], str))):
+                raise ValueError('Malformed GitHub release entry')
+            result.append(release)
+    return result
 
 
 if __name__ == '__main__':
