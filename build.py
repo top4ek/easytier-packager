@@ -602,7 +602,11 @@ def verify(directory: Path, tag: str) -> None:
         if actual_digest != digest:
             raise VerificationError(f"SHA-256 mismatch for {name}")
 
-    provenance = (directory / "provenance.txt").read_text()
+    provenance_bytes = (directory / "provenance.txt").read_bytes()
+    try:
+        provenance = provenance_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise VerificationError("provenance.txt is not valid UTF-8") from exc
     values = _parse_provenance(provenance)
     expected_provenance = {
         "tag": tag,
@@ -624,7 +628,6 @@ def verify(directory: Path, tag: str) -> None:
                 *(f"license.{name}" for name in _LICENSE_INPUTS)):
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", values.get(key, "")):
             raise VerificationError(f"provenance missing digest for {key}")
-    provenance_bytes = provenance.encode()
 
     examples: dict[str, bytes] = {}
     unifi_upstream_arch = UNIFI_ARCH[0]
