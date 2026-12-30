@@ -18,6 +18,7 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent
@@ -175,32 +176,35 @@ def _tar_gz(entries: list[tuple[str, str, bytes | str | None, int]]) -> bytes:
 
 
 def _read_tar_gz_bytes(data: bytes, label: str, error=BuildError) -> dict[str, tuple[bytes | None, int, bool, str]]:
-    try:
-        archive = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
-    except (tarfile.TarError, OSError, EOFError) as exc:
-        raise error(f"{label}: invalid gzip tar archive: {exc}") from exc
     members: dict[str, tuple[bytes | None, int, bool, str]] = {}
     seen_paths: set[PurePosixPath] = set()
-    with archive:
-        for info in archive:
-            path = PurePosixPath(info.name)
-            if path in seen_paths:
-                raise error(f"{label}: duplicate tar entry {info.name!r}")
-            seen_paths.add(path)
-            if info.uid != 0 or info.gid != 0 or info.uname or info.gname:
-                raise error(
-                    f"{label}: unexpected tar ownership for {info.name!r}: "
-                    f"uid={info.uid}, gid={info.gid}, uname={info.uname!r}, gname={info.gname!r}"
-                )
-            if info.isdir():
-                members[info.name] = (None, info.mode, True, "")
-            elif info.isfile():
-                handle = archive.extractfile(info)
-                members[info.name] = (handle.read() if handle else b"", info.mode, False, "")
-            elif info.issym():
-                members[info.name] = (None, info.mode, False, info.linkname)
-            else:
-                raise error(f"{label}: unsupported tar entry {info.name}")
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as stream:
+            with tarfile.open(fileobj=stream, mode="r:") as archive:
+                for info in archive:
+                    path = PurePosixPath(info.name)
+                    if path in seen_paths:
+                        raise error(f"{label}: duplicate tar entry {info.name!r}")
+                    seen_paths.add(path)
+                    if info.uid != 0 or info.gid != 0 or info.uname or info.gname:
+                        raise error(
+                            f"{label}: unexpected tar ownership for {info.name!r}: "
+                            f"uid={info.uid}, gid={info.gid}, uname={info.uname!r}, gname={info.gname!r}"
+                        )
+                    if info.isdir():
+                        members[info.name] = (None, info.mode, True, "")
+                    elif info.isfile():
+                        with archive.extractfile(info) as handle:
+                            members[info.name] = (handle.read(), info.mode, False, "")
+                    elif info.issym():
+                        members[info.name] = (None, info.mode, False, info.linkname)
+                    else:
+                        raise error(f"{label}: unsupported tar entry {info.name}")
+            # Tar iteration ends before gzip necessarily validates its CRC and size.
+            while stream.read(64 * 1024):
+                pass
+    except (tarfile.TarError, OSError, EOFError, zlib.error) as exc:
+        raise error(f"{label}: invalid gzip tar archive: {exc}") from exc
     return members
 
 
