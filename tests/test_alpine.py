@@ -176,6 +176,17 @@ class TestAlpine(unittest.TestCase):
                 f'[network_identity]\nnetwork_name = "alpine-test"\nnetwork_secret = "{secret}"\n'
                 '[flags]\nno_tun = true\n'
             )
+            for uid, gid, mode in (
+                (0, group.gr_gid, 0o644),
+                (0, group.gr_gid, 0o660),
+                (user.pw_uid, group.gr_gid, 0o640),
+                (0, 0, 0o640),
+            ):
+                config(beacon, beacon_text)
+                os.chown(beacon_cfg, uid, gid)
+                beacon_cfg.chmod(mode)
+                reject(beacon, "Configuration must be owned by root:easytier with mode 0640")
+
             config(beacon, beacon_text)
             run("rc-service", beacon, "start")
             eventually("beacon RPC", lambda: rpc_available(15881))
