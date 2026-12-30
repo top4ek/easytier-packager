@@ -1,0 +1,10 @@
+#!/bin/sh
+# EasyTier init script for Entware.
+# rc.unslung sources executable S* scripts, so this file must never call exit
+# or alter the calling shell's options.
+
+et_root="${EASYTIER_ROOT:-}"
+et_root="${et_root%/}"
+. "${et_root}/opt/share/easytier/service.sh"
+
+et_init_main "$@"
