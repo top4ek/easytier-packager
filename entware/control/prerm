@@ -1,0 +1,39 @@
+#!/bin/sh
+# EasyTier opkg prerm: stop the service without deleting any user data.
+# On upgrade, remember whether it was running so postinst can restart only that instance.
+
+et_root="${EASYTIER_ROOT:-}"
+et_root="${et_root%/}"
+. "${et_root}/opt/share/easytier/service.sh"
+
+et_action="${1:-remove}"
+case "$et_action" in
+    upgrade|failed-upgrade)
+        if et_is_running; then
+            if ! mkdir -p "$(dirname "$ET_UPGRADE_STATE")"; then
+                et_error "cannot create upgrade state directory"
+                exit 1
+            fi
+            if ! ( umask 077; : > "$ET_UPGRADE_STATE" ); then
+                et_error "cannot record upgrade state: $ET_UPGRADE_STATE"
+                exit 1
+            fi
+            et_stop || exit $?
+        else
+            if ! rm -f "$ET_UPGRADE_STATE"; then
+                et_error "cannot clear upgrade state: $ET_UPGRADE_STATE"
+                exit 1
+            fi
+        fi
+        ;;
+    *)
+        if et_is_running; then
+            et_stop || exit $?
+        fi
+        if ! rm -f "$ET_UPGRADE_STATE"; then
+            et_error "cannot clear upgrade state: $ET_UPGRADE_STATE"
+            exit 1
+        fi
+        ;;
+esac
+exit 0

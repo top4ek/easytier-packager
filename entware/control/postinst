@@ -1,0 +1,29 @@
+#!/bin/sh
+# EasyTier opkg postinst: restart only instances that were running before an upgrade.
+# Fresh installs and upgrades of stopped services do nothing and never overwrite user config.
+
+et_root="${EASYTIER_ROOT:-}"
+et_root="${et_root%/}"
+. "${et_root}/opt/share/easytier/service.sh"
+
+et_action="${1:-configure}"
+case "$et_action" in
+    configure|"")
+        if [ -f "$ET_UPGRADE_STATE" ]; then
+            rm -f "$ET_UPGRADE_STATE"
+            et_secure_config || {
+                et_error "upgrade: not restarting easytier; cannot secure config permissions"
+                exit 1
+            }
+            if ! et_validate; then
+                et_error "upgrade: not restarting easytier; validation failed"
+                exit 1
+            fi
+            if ! et_start; then
+                et_error "upgrade: failed to restart easytier"
+                exit 1
+            fi
+        fi
+        ;;
+esac
+exit 0
