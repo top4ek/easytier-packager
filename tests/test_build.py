@@ -470,6 +470,41 @@ class BuildTests(unittest.TestCase):
                         path.write_bytes(original)
                         sums.write_text(original_sums)
 
+    def test_publisher_rejects_damaged_gzip_trailers_with_valid_checksums(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        sums = out / "SHA256SUMS"
+        original_sums = sums.read_text()
+        ipk_name = f"easytier_{VERSION}_mips-3.4.ipk"
+
+        def corrupt_crc(raw):
+            return raw[:-8] + bytes([raw[-8] ^ 1]) + raw[-7:]
+
+        for package, layer in (
+            (ipk_name, None),
+            (ipk_name, "./control.tar.gz"),
+            (ipk_name, "./data.tar.gz"),
+            (UNIFI_NAME, None),
+        ):
+            path = out / package
+            original = path.read_bytes()
+            label = f"{package}:{layer.removeprefix('./').removesuffix('.tar.gz')}" if layer else package
+            for damage, mutate in (("bad CRC", corrupt_crc), ("missing trailer", lambda raw: raw[:-8])):
+                with self.subTest(package=package, layer=layer, damage=damage):
+                    changed = self.replace_tar_member(original, layer, mutate) if layer else mutate(original)
+                    path.write_bytes(changed)
+                    sums.write_text(original_sums.replace(
+                        f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
+                    try:
+                        with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                            with self.assertRaisesRegex(buildmod.VerificationError, "invalid gzip tar archive") as error:
+                                publish(TAG)
+                        self.assertTrue(str(error.exception).startswith(f"{label}:"))
+                    finally:
+                        path.write_bytes(original)
+                        sums.write_text(original_sums)
+
     def test_publisher_rejects_mismatched_or_non_utf8_provenance(self):
         out = self.build()
         self.addCleanup(os.chdir, Path.cwd())
