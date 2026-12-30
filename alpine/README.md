@@ -33,7 +33,7 @@ The binaries are in `/usr/bin`, the OpenRC template is `/etc/init.d/easytier`, a
 
 ### Configure an instance
 
-Create one private TOML file and one relative service symlink per instance. Use an ASCII letter or digit first, followed by ASCII letters, digits, underscores or hyphens. As root, for an instance named `office`:
+Create one private TOML file and one relative service symlink per instance. OpenRC refuses to start unless the TOML is a regular file (not a symlink) owned by `root:easytier` with mode `0640`. Use an ASCII letter or digit first, followed by ASCII letters, digits, underscores or hyphens. As root, for an instance named `office`:
 
 ```sh
 install -o root -g easytier -m 0640 /etc/easytier/config.toml.example /etc/easytier/office.toml

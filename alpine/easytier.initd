@@ -35,6 +35,10 @@ start_pre() {
         eerror "Missing configuration: create a regular file at $config"
         return 1
     fi
+    if [ "$(stat -c '%u:%G:%a' "$config" 2>/dev/null)" != "0:easytier:640" ]; then
+        eerror "Configuration must be owned by root:easytier with mode 0640: $config"
+        return 1
+    fi
     if ! (cd "$directory" && su -s /bin/sh -c "exec $command $config --check-config" easytier) \
             >/dev/null 2>&1; then
         eerror "Invalid configuration or unreadable file: $config"
