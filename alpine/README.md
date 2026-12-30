@@ -1,6 +1,6 @@
 # EasyTier on Alpine Linux
 
-The standalone APK installs both `easytier-core` and `easytier-cli`, an OpenRC service, a configuration example and license/source notices. It is an unsigned APKv3 for **Alpine 3.23 or newer with `apk-tools` 3**, verified on Alpine 3.24 **x86_64**. It does not need a glibc shim. The package does not start or enable a tunnel and does not install an active configuration.
+The standalone APK installs both `easytier-core` and `easytier-cli`, an OpenRC service template, a configuration example and license/source notices. It is an unsigned APKv3 for **Alpine 3.24 x86_64** with `apk-tools` 3 and OpenRC 0.63.2 or newer. It does not need a glibc shim. The package creates the system user and group `easytier` and sets `/etc/easytier` to `root:easytier` mode `0750`. It does not create an instance, start a process or enable a service at boot.
 
 EasyTier v2.7.2 publishes a self-contained Linux x86_64 archive but no 32-bit Linux x86 archive. The upstream `app-*-release.apk` files are Android apps, not Alpine packages. No 32-bit `x86` or `aarch64` APK is produced.
 
@@ -9,7 +9,7 @@ EasyTier v2.7.2 publishes a self-contained Linux x86_64 archive but no 32-bit Li
 From the repository root in an isolated Alpine builder, use Python 3.11+, `apk-tools` 3 and authenticated `gh`. Run as root inside the builder so the package records root ownership:
 
 ```sh
-python3 alpine.py v2.7.2-1 --dist dist-alpine
+python3 alpine.py v2.7.2-2 --dist dist-alpine
 ```
 
 This verifies the official release archive against GitHub release metadata and the upstream checksum manifest, records the source commit and rejects non-x86_64 or loader-dependent executables. For an offline build, pass `--upstream DIR` with an independently verified `easytier-linux-x86_64-v2.7.2.zip`, its official `SHA256SUMS`, and `UPSTREAM_COMMIT` containing the verified full commit ID. A local manifest is only as trustworthy as its source. Use a fresh output directory and keep the `apk-tools` version fixed when comparing reproducible builds.
@@ -22,23 +22,35 @@ No signing key is needed for manual installation. Transfer all three output file
 
 ```sh
 sha256sum -c SHA256SUMS &&
-  apk add --network=no --allow-untrusted ./easytier-2.7.2-r1-x86_64.apk &&
+  apk add --network=no --allow-untrusted ./easytier-2.7.2-r2-x86_64.apk &&
   easytier-core --version &&
   easytier-cli --version
 ```
 
-The binaries are in `/usr/bin`, the OpenRC service is `/etc/init.d/easytier`, and the license files and embedded `provenance.txt` are in `/usr/share/licenses/easytier`.
+The binaries are in `/usr/bin`, the OpenRC template is `/etc/init.d/easytier`, and the license files and embedded `provenance.txt` are in `/usr/share/licenses/easytier`. For offline installation, have the system dependencies `busybox`, `openrc` and `python3` installed beforehand. The launcher uses Python's TOML parser to pass `rpc_portal` to EasyTier 2.7.2, which only reads that setting as a process option.
 
-For a tunnel, the host must already have OpenRC and kernel TUN support (`/dev/net/tun`). Copy the example once and keep the active file private:
+### Configure an instance
+
+Create one private TOML file and one relative service symlink per instance. Use an ASCII letter or digit first, followed by ASCII letters, digits, underscores or hyphens. As root, for an instance named `office`:
 
 ```sh
-install -m 0600 /etc/easytier/config.toml.example /etc/easytier/config.toml
+install -o root -g easytier -m 0640 /etc/easytier/config.toml.example /etc/easytier/office.toml
+# Edit office.toml before starting the service; use unique listeners and a loopback RPC address.
+ln -s easytier /etc/init.d/easytier.office
+rc-service easytier.office start
+rc-service easytier.office status
+easytier-cli -p 127.0.0.1:15888 node info  # Use this instance's configured RPC address.
+rc-update add easytier.office default      # Optional: enable at boot.
 ```
 
-Edit the copy to replace the placeholders and configure only trusted peers and the desired routing/firewall policy. Then run `rc-service easytier start`; use `rc-update add easytier default` only if you also want startup at boot. Check status with `rc-service easytier status`. The service checks the configuration before starting.
+Set peers, credentials, listeners, RPC and TUN behavior in the instance TOML. `easytier` itself is not a startable service and there is no fallback to `config.toml`. OpenRC waits for its `net` dependency and validates the TOML as the unprivileged user before launch. The validation failure message identifies the file without printing its contents. Core stdout/stderr are not sent to service logs because upstream may print configuration values; use the instance's local RPC for diagnostics. OpenRC supervises each instance separately, with bounded retries.
+
+The host must permit OpenRC to grant `CAP_NET_ADMIN` (TUN and routes) and `CAP_NET_RAW` (FakeTCP) to the service process. No file capabilities are set on the binaries. A tunnel needs kernel TUN support and access to `/dev/net/tun`; a beacon with `[flags]` and `no_tun = true` can start without the device. The package does not change firewall, NAT or global sysctls.
 
 ## Upgrade or remove
 
-If running, stop EasyTier with `rc-service easytier stop`. Upgrade by verifying the new APK and repeating `apk add` with the newer file. Start it again only when ready; the administrator's `config.toml` and runlevel choice remain unchanged.
+Before upgrading from the old single-service layout, stop and disable `easytier` with the old package still installed. After installing the new APK, copy the old `config.toml` to a named file with owner `root:easytier` and mode `0640`, then create and explicitly enable the named service if desired. The package does not migrate files or runlevel entries automatically.
 
-Before removing the APK, stop the service and, if enabled, run `rc-update del easytier default`. Then run `apk del --network=no easytier`. The private configuration is not owned by the package and remains on disk; back it up or remove it separately.
+For later upgrades, stop running instances, verify the new APK, and repeat `apk add` with the newer file. Instance configurations, service symlinks and runlevel entries are preserved. Start the instances again when ready.
+
+Before removal, stop and disable each instance, and remove its symlink from `/etc/init.d`. Then run `apk del --network=no easytier`. Instance configurations and the system user/group remain, so the permissions also survive a reinstall. Back up or remove them separately.

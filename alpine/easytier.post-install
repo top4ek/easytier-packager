@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+if ! grep -q '^easytier:' /etc/group; then
+    addgroup -S easytier
+fi
+if ! id -u easytier >/dev/null 2>&1; then
+    adduser -S -D -H -h /var/empty -s /sbin/nologin -G easytier easytier
+fi
+
+chown root:easytier /etc/easytier
+chmod 0750 /etc/easytier

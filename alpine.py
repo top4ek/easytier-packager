@@ -94,15 +94,19 @@ def build(tag: str, *, dist: Path, upstream: Path | None = None) -> Path:
             "usr/share/licenses/easytier/provenance.txt": (provenance, 0o644),
             "etc/easytier/config.toml.example": ((router.ROOT / "config.toml.example").read_bytes(), 0o644),
             "etc/init.d/easytier": ((router.ROOT / "alpine/easytier.initd").read_bytes(), 0o755),
+            "usr/libexec/easytier/run": ((router.ROOT / "alpine/easytier-run").read_bytes(), 0o755),
         })
 
         stage = work / "stage"
         stage.mkdir()
         package = stage / f"easytier-{apk_version}-{ARCH}.apk"
+        install_script = router.ROOT / "alpine/easytier.post-install"
         _apk("mkpkg", "--xattrs=no", "-F", str(payload), "-o", str(package),
              "-I", "name:easytier", "-I", f"version:{apk_version}", "-I", f"arch:{ARCH}",
              "-I", "description:EasyTier mesh VPN core and CLI", "-I", "license:LGPL-3.0-only",
-             "-I", f"url:https://github.com/{router.UPSTREAM_REPO}")
+             "-I", f"url:https://github.com/{router.UPSTREAM_REPO}",
+             "-I", "depends:busybox openrc>=0.63.2 python3",
+             "-s", f"post-install:{install_script}", "-s", f"post-upgrade:{install_script}")
         _apk("verify", "--allow-untrusted", str(package))
         (stage / "provenance.txt").write_bytes(provenance)
         (stage / "SHA256SUMS").write_text(
