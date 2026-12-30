@@ -1,3 +1,4 @@
+from copy import copy
 import hashlib
 import io
 import os
@@ -273,6 +274,53 @@ class BuildTests(unittest.TestCase):
         provenance.unlink()
         with self.assertRaises(buildmod.VerificationError):
             buildmod.verify(out, TAG)
+
+    def test_verify_rejects_duplicate_tar_members_even_with_valid_checksums(self):
+        out = self.build()
+        ipk_name = f"easytier_{VERSION}_mips-3.4.ipk"
+        sums = out / "SHA256SUMS"
+        original_sums = sums.read_text().splitlines()
+
+        def append_duplicate(raw, member, alias, layer):
+            entries = self.read_tar(raw)
+            if layer:
+                info, payload = entries[layer]
+                entries[layer] = (info, append_duplicate(payload, member, alias, None))
+            else:
+                entries[alias] = entries[member]
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+                for name, (info, payload) in entries.items():
+                    info = copy(info)
+                    info.name = name
+                    if payload is not None:
+                        info.size = len(payload)
+                    archive.addfile(info, io.BytesIO(payload) if payload is not None else None)
+                    if layer is None and name == member == alias:
+                        archive.addfile(info, io.BytesIO(payload))
+            return buffer.getvalue()
+
+        for package, layer, member, alias in (
+            (ipk_name, None, "./debian-binary", "./debian-binary"),
+            (ipk_name, "./control.tar.gz", "./control", "./control"),
+            (ipk_name, "./data.tar.gz", "./opt/etc/easytier/config.toml.example",
+             "opt/etc/easytier/config.toml.example"),
+            (UNIFI_NAME, None, "config.toml.example", "config.toml.example"),
+        ):
+            with self.subTest(package=package, layer=layer):
+                path = out / package
+                original = path.read_bytes()
+                mutated = append_duplicate(original, member, alias, layer)
+                path.write_bytes(mutated)
+                sums.write_text("\n".join(
+                    f"{sha256(mutated)}  {package}" if line.split("  ", 1)[1] == package else line
+                    for line in original_sums
+                ) + "\n")
+                try:
+                    with self.assertRaisesRegex(buildmod.VerificationError, "duplicate tar entry"):
+                        buildmod.verify(out, TAG)
+                finally:
+                    path.write_bytes(original)
 
     def test_build_is_deterministic(self):
         first = self.build(dist=self.tmp / "dist1")
