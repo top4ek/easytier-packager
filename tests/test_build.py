@@ -15,8 +15,8 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 import build as buildmod  # noqa: E402
 
-TAG = "v2.7.2-1"
-VERSION = "2.7.2-1"
+TAG = "v2.7.2-2"
+VERSION = "2.7.2-2"
 UPSTREAM = "v2.7.2"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
@@ -27,7 +27,7 @@ TARGETS = {
 }
 
 IPK_NAMES = {f"easytier_{VERSION}_{arch}.ipk" for arch in TARGETS}
-UNIFI_NAME = f"easytier-unifi_{VERSION}_arm64.tar.gz"
+UNIFI_NAME = f"easytier-unifi_{VERSION}_arm64.deb"
 RELEASE_FILES = IPK_NAMES | {UNIFI_NAME, "SHA256SUMS", "provenance.txt"}
 
 
@@ -59,9 +59,7 @@ class BuildTests(unittest.TestCase):
         self.write_file(self.root / "entware/data/opt/etc/easytier/config.toml.example", "stale\n")
         self.write_file(self.root / "entware/control/postinst", "#!/bin/sh\nexit 0\n", 0o755)
         self.write_file(self.root / "entware/control/prerm", "#!/bin/sh\nexit 0\n", 0o755)
-        self.write_file(self.root / "unifi/install.sh", "#!/bin/sh\nexit 0\n", 0o755)
-        self.write_file(self.root / "unifi/easytier.service", "[Unit]\n", 0o644)
-        self.write_file(self.root / "unifi/README.md", "# internal readme\n")
+        self.write_file(self.root / "unifi/debian/easytier.service", "[Unit]\nDescription=Test unit\n")
         self.binaries = {}
         self.write_upstream()
 
@@ -178,35 +176,51 @@ class BuildTests(unittest.TestCase):
                 self.assertFalse(name.endswith("config.toml"), name)
                 self.assertNotIn("readme", name.lower())
 
-    def test_unifi_archive_root_excludes_readme_and_injects_files(self):
+    def test_unifi_deb_contains_only_expected_payload_and_control(self):
         self.write_file(self.root / "unifi/sub/README.md", "nested readme\n")
+        self.write_file(self.root / "unifi/install.sh", "#!/bin/sh\nexit 1\n", 0o755)
+        self.write_file(self.root / "unifi/debian/config.toml", "secret = 1\n")
         out = self.build()
-        archive = out / UNIFI_NAME
-        self.assertTrue(archive.read_bytes().startswith(b"\x1f\x8b"))
-        entries = self.read_tar(archive.read_bytes())
-        files = {name: value for name, value in entries.items() if not value[0].isdir()}
-        self.assertEqual(set(files), {
-            "install.sh",
-            "easytier.service",
-            "config.toml.example",
-            "bin/easytier-core",
-            "bin/easytier-cli",
-            "licenses/EasyTier-LICENSE",
-            "licenses/GPL-3.0",
-            "licenses/NOTICE",
-            "licenses/PACKAGER-LICENSE",
-            "licenses/provenance.txt",
-        })
-        self.assertEqual(files["install.sh"][0].mode & 0o777, 0o755)
-        self.assertEqual(files["easytier.service"][0].mode & 0o777, 0o644)
-        self.assertEqual(files["bin/easytier-core"][1], self.binaries["aarch64"]["core"])
-        self.assertEqual(files["bin/easytier-cli"][1], self.binaries["aarch64"]["cli"])
-        self.assertEqual(files["bin/easytier-core"][0].mode & 0o777, 0o755)
-        self.assertEqual(files["config.toml.example"][1], b'instance_name = "test"\n')
-        self.assertEqual(files["licenses/provenance.txt"][1], (out / "provenance.txt").read_bytes())
-        for name in entries:
-            self.assertNotIn("readme", name.lower())
-            self.assertFalse(name.endswith("config.toml"), name)
+        package = out / UNIFI_NAME
+        data_tar = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", package])
+        doc = "./usr/share/doc/easytier-unifi"
+        expected = {
+            "./lib/systemd/system/easytier.service": b"[Unit]\nDescription=Test unit\n",
+            "./usr/bin/easytier-core": self.binaries["aarch64"]["core"],
+            "./usr/bin/easytier-cli": self.binaries["aarch64"]["cli"],
+            f"{doc}/config.toml.example": b'instance_name = "test"\n',
+            f"{doc}/EasyTier-LICENSE": b"LGPL test\n",
+            f"{doc}/GPL-3.0": b"GPL test\n",
+            f"{doc}/NOTICE": b"NOTICE test\n",
+            f"{doc}/PACKAGER-LICENSE": b"MIT test\n",
+            f"{doc}/provenance.txt": (out / "provenance.txt").read_bytes(),
+        }
+        with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:") as archive:
+            files = {}
+            for entry in archive:
+                self.assertEqual((entry.uid, entry.gid), (0, 0), entry.name)
+                mode = 0o755 if entry.isdir() or entry.name.startswith("./usr/bin/") else 0o644
+                self.assertEqual(entry.mode, mode, entry.name)
+                if not entry.isdir():
+                    self.assertTrue(entry.isfile(), entry.name)
+                    files[entry.name] = archive.extractfile(entry).read()
+            self.assertEqual(files, expected)
+        control = self.tmp / "control"
+        subprocess.run(["dpkg-deb", "-e", package, control], check=True)
+        self.assertEqual({p.name for p in control.iterdir()}, {"control"})
+        fields = dict(line.split(": ", 1) for line in (control / "control").read_text().splitlines())
+        self.assertEqual(fields["Package"], "easytier-unifi")
+        self.assertEqual(fields["Version"], VERSION)
+        self.assertEqual(fields["Architecture"], "arm64")
+        self.assertEqual(fields["Depends"], "systemd")
+        self.assertRegex(fields["Maintainer"], r".+ <[^ >]+@[^ >]+>")
+        self.assertTrue(fields["Description"])
+
+    def test_missing_debian_unit_cannot_publish(self):
+        (self.root / "unifi/debian/easytier.service").unlink()
+        with self.assertRaisesRegex(buildmod.BuildError, "missing regular service unit"):
+            self.build()
+        self.assertFalse(self.dist.exists())
 
     def test_rejects_elf_target_mismatch(self):
         self.write_upstream(override={"mipsel": {"core": make_elf(64, 1, 183, b"wrong")}})
@@ -219,32 +233,25 @@ class BuildTests(unittest.TestCase):
         with self.assertRaisesRegex(buildmod.BuildError, "SHA-256|checksum|digest"):
             self.build()
 
-    def test_rejects_live_config_in_platform_sources(self):
+    def test_rejects_live_config_in_entware_sources(self):
         self.write_file(self.root / "entware/data/opt/etc/easytier/config.toml", "secret = 1\n")
         with self.assertRaisesRegex(buildmod.BuildError, "config.toml"):
             self.build()
-        (self.root / "entware/data/opt/etc/easytier/config.toml").unlink()
-        self.write_file(self.root / "unifi/config.toml", "secret = 1\n")
-        with self.assertRaisesRegex(buildmod.BuildError, "config.toml"):
-            self.build()
 
-    def test_rejects_platform_readme_only_as_excluded_not_control(self):
+    def test_excludes_entware_platform_readme(self):
         self.write_file(self.root / "entware/data/opt/README.md", "docs\n")
-        self.write_file(self.root / "unifi/README.txt", "docs\n")
         out = self.build()
         ipk = out / f"easytier_{VERSION}_mipsel-3.4.ipk"
         with tarfile.open(ipk, "r:gz") as outer:
             data = self.read_tar(outer.extractfile("./data.tar.gz").read())
         self.assertNotIn("./opt/README.md", data)
-        entries = self.read_tar((out / UNIFI_NAME).read_bytes())
-        self.assertNotIn("README.txt", entries)
 
     def test_verify_rejects_missing_extra_tampered_and_wrong_tag(self):
         out = self.build()
         buildmod.verify(out, TAG)
 
         with self.assertRaises(buildmod.VerificationError):
-            buildmod.verify(out, "v2.7.2-2")
+            buildmod.verify(out, "v2.7.2-3")
 
         extra = out / "unexpected.txt"
         extra.write_text("extra\n")
@@ -260,7 +267,7 @@ class BuildTests(unittest.TestCase):
         package.write_bytes(original)
 
         provenance = out / "provenance.txt"
-        provenance.write_text("tag=v2.7.2-1\nversion=2.7.2-1\nupstream_tag=v2.7.2\n")
+        provenance.write_text(f"tag={TAG}\nversion={VERSION}\nupstream_tag={UPSTREAM}\n")
         # Recompute the sum for the tampered provenance; structural checks still fail.
         lines = []
         for line in (out / "SHA256SUMS").read_text().splitlines():
@@ -274,6 +281,16 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(buildmod.VerificationError):
             buildmod.verify(out, TAG)
 
+    def test_verify_rejects_tarball_renamed_to_deb_even_with_matching_checksum(self):
+        out = self.build()
+        archive = (out / f"easytier_{VERSION}_aarch64-3.10.ipk").read_bytes()
+        package = out / UNIFI_NAME
+        sums = out / "SHA256SUMS"
+        sums.write_text(sums.read_text().replace(sha256(package.read_bytes()), sha256(archive)))
+        package.write_bytes(archive)
+        with self.assertRaisesRegex(buildmod.VerificationError, "dpkg-deb --ctrl-tarfile"):
+            buildmod.verify(out, TAG)
+
     def test_build_is_deterministic(self):
         first = self.build(dist=self.tmp / "dist1")
         second = self.build(dist=self.tmp / "dist2")
@@ -281,7 +298,7 @@ class BuildTests(unittest.TestCase):
             self.assertEqual((first / name).read_bytes(), (second / name).read_bytes(), name)
 
     def test_invalid_tag_rejected(self):
-        for tag in ("2.7.2-1", "v2.7.2", "v2.7-1", "v2.7.2-0", "v2.7.2-1-extra"):
+        for tag in ("2.7.2-2", "v2.7.2", "v2.7-2", "v2.7.2-0", "v2.7.2-2-extra"):
             with self.subTest(tag=tag), self.assertRaises(buildmod.BuildError):
                 self.build(tag=tag)
 

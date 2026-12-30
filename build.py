@@ -38,6 +38,16 @@ ELF_NAMES = {(1, 1, 8): "ELF32 little-endian MIPS", (1, 2, 8): "ELF32 big-endian
 
 PACKAGE_NAME = "easytier"
 UNIFI_PACKAGE_NAME = "easytier-unifi"
+UNIFI_DEB_ARCH = "arm64"
+UNIFI_DOC = f"usr/share/doc/{UNIFI_PACKAGE_NAME}"
+UNIFI_UNIT = "lib/systemd/system/easytier.service"
+UNIFI_BINARIES = ("usr/bin/easytier-core", "usr/bin/easytier-cli")
+UNIFI_LICENSES = ("EasyTier-LICENSE", "GPL-3.0", "NOTICE", "PACKAGER-LICENSE")
+UNIFI_FILE_MODES = {
+    **dict.fromkeys(UNIFI_BINARIES, 0o755),
+    UNIFI_UNIT: 0o644,
+    **{f"{UNIFI_DOC}/{name}": 0o644 for name in (*UNIFI_LICENSES, "config.toml.example", "provenance.txt")},
+}
 
 
 class BuildError(Exception):
@@ -71,7 +81,7 @@ def parse_tag(tag: str) -> tuple[str, str]:
 def package_names(tag: str) -> tuple[set[str], dict[str, str], str]:
     _, version = parse_tag(tag)
     ipks = {arch: f"{PACKAGE_NAME}_{version}_{arch}.ipk" for arch in IPK_ARCHES}
-    unifi = f"{UNIFI_PACKAGE_NAME}_{version}_arm64.tar.gz"
+    unifi = f"{UNIFI_PACKAGE_NAME}_{version}_{UNIFI_DEB_ARCH}.deb"
     return set(ipks.values()) | {unifi}, ipks, unifi
 
 
@@ -380,16 +390,71 @@ def _make_ipk(data_files: dict[str, tuple[str, bytes | str, int]], control_scrip
     ])
 
 
-def _make_unifi(files: dict[str, tuple[str, bytes | str, int]]) -> bytes:
-    if "install.sh" not in files:
-        raise BuildError("unifi/ must contain install.sh")
-    install_kind, install_payload, _ = files["install.sh"]
-    files["install.sh"] = (install_kind, install_payload, 0o755)
-    return _tar_gz(_with_dirs(files))
+def _dpkg_deb(*args: str | Path, error=BuildError, env=None) -> bytes:
+    try:
+        result = subprocess.run(["dpkg-deb", *args], capture_output=True, env=env)
+    except OSError as exc:
+        raise error(f"could not run dpkg-deb: {exc}") from exc
+    if result.returncode:
+        raise error(f"dpkg-deb {args[0]} failed: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout
+
+
+def _make_unifi(output: Path, version: str, files: dict[str, bytes]) -> None:
+    control = (
+        f"Package: {UNIFI_PACKAGE_NAME}\n"
+        f"Version: {version}\n"
+        f"Architecture: {UNIFI_DEB_ARCH}\n"
+        "Section: net\n"
+        "Priority: optional\n"
+        "Maintainer: easytier-packager <top4ek@users.noreply.github.com>\n"
+        "Depends: systemd\n"
+        "Description: EasyTier mesh VPN core and CLI for UniFi OS\n"
+    ).encode()
+    with tempfile.TemporaryDirectory(prefix="unifi-deb-") as work:
+        tree = Path(work)
+        for name, data in {"DEBIAN/control": control, **files}.items():
+            path = tree / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            path.chmod(UNIFI_FILE_MODES.get(name, 0o644))
+        # mkdir respects the caller's umask; package directory modes must not.
+        for directory, _, _ in os.walk(tree):
+            os.chmod(directory, 0o755)
+        env = dict(os.environ, SOURCE_DATE_EPOCH="0")
+        _dpkg_deb("--build", "--root-owner-group", "-Zgzip", "-z6", tree, output, env=env)
+
+
+def _deb_files(package: Path, option: str, expected: dict[str, int]) -> dict[str, bytes]:
+    directories = {str(parent) for name in expected for parent in PurePosixPath(name).parents}
+    seen = set()
+    files = {}
+    raw_tar = _dpkg_deb(option, package, error=VerificationError)
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as archive:
+            for entry in archive:
+                name = entry.name.removeprefix("./")
+                if name in seen:
+                    raise VerificationError(f"{package.name}: duplicate {name}")
+                seen.add(name)
+                if entry.uid != 0 or entry.gid != 0:
+                    raise VerificationError(f"{package.name}: {name} is not root-owned")
+                if entry.isdir() and name in directories and entry.mode == 0o755:
+                    continue
+                if not entry.isfile() or name not in expected or entry.mode != expected[name]:
+                    raise VerificationError(f"{package.name}: unexpected file or mode: {name}")
+                with archive.extractfile(entry) as handle:
+                    files[name] = handle.read()
+    except (OSError, EOFError, tarfile.TarError) as exc:
+        raise VerificationError(f"{package.name}: invalid {option} archive: {exc}") from exc
+    if missing := expected.keys() - files.keys():
+        raise VerificationError(f"{package.name}: missing {', '.join(sorted(missing))}")
+    return files
 
 
 def _build_into(stage: Path, tag: str, root: Path, upstream_dir: Path) -> None:
     upstream_tag, version = parse_tag(tag)
+    _, ipk_names, unifi_name = package_names(tag)
     binaries, asset_digests = _load_upstream_binaries(upstream_dir, upstream_tag)
     commit_file = upstream_dir / "UPSTREAM_COMMIT"
     if commit_file.is_file():
@@ -430,22 +495,19 @@ def _build_into(stage: Path, tag: str, root: Path, upstream_dir: Path) -> None:
         if mandatory not in control_scripts:
             raise BuildError(f"missing entware/control/{mandatory}")
 
-    # Unifi inputs.
-    unifi_files = _collect_tree(root / "unifi")
-    for mandatory in ("install.sh", "easytier.service"):
-        if mandatory not in unifi_files:
-            raise BuildError(f"missing unifi/{mandatory}")
+    unit = root / "unifi" / "debian" / "easytier.service"
+    if not unit.is_file() or unit.is_symlink():
+        raise BuildError(f"missing regular service unit: {unit}")
 
-    def common_license_files():
-        return {
-            "EasyTier-LICENSE": ("file", license_bytes, 0o644),
-            "GPL-3.0": ("file", gpl_bytes, 0o644),
-            "NOTICE": ("file", notice_bytes, 0o644),
-            "PACKAGER-LICENSE": ("file", packager_license_bytes, 0o644),
-            "provenance.txt": ("file", provenance_bytes, 0o644),
-        }
+    docs = {
+        "EasyTier-LICENSE": license_bytes,
+        "GPL-3.0": gpl_bytes,
+        "NOTICE": notice_bytes,
+        "PACKAGER-LICENSE": packager_license_bytes,
+        "provenance.txt": provenance_bytes,
+    }
 
-    package_bytes: dict[str, bytes] = {}
+    checksums = {}
     for arch, (upstream_arch, _spec) in IPK_ARCHES.items():
         data_files = dict(entware_data)
         data_files.update({
@@ -453,27 +515,23 @@ def _build_into(stage: Path, tag: str, root: Path, upstream_dir: Path) -> None:
             "opt/bin/easytier-cli": ("file", binaries[(upstream_arch, "easytier-cli")], 0o755),
             "opt/etc/easytier/config.toml.example": ("file", config_bytes, 0o644),
         })
-        for name, entry in common_license_files().items():
-            data_files[f"opt/share/licenses/easytier/{name}"] = entry
-        ipk_name = f"{PACKAGE_NAME}_{version}_{arch}.ipk"
-        package_bytes[ipk_name] = _make_ipk(data_files, control_scripts, version, arch)
+        for name, data in docs.items():
+            data_files[f"opt/share/licenses/easytier/{name}"] = ("file", data, 0o644)
+        ipk_name = ipk_names[arch]
+        data = _make_ipk(data_files, control_scripts, version, arch)
+        (stage / ipk_name).write_bytes(data)
+        checksums[ipk_name] = _sha256(data)
 
-    unifi_arch, _ = UNIFI_ARCH
-    files = dict(unifi_files)
-    files.update({
-        "bin/easytier-core": ("file", binaries[(unifi_arch, "easytier-core")], 0o755),
-        "bin/easytier-cli": ("file", binaries[(unifi_arch, "easytier-cli")], 0o755),
-        "config.toml.example": ("file", config_bytes, 0o644),
-    })
-    for name, entry in common_license_files().items():
-        files[f"licenses/{name}"] = entry
-    unifi_name = f"{UNIFI_PACKAGE_NAME}_{version}_arm64.tar.gz"
-    package_bytes[unifi_name] = _make_unifi(files)
+    files = {path: binaries[(UNIFI_ARCH[0], PurePosixPath(path).name)] for path in UNIFI_BINARIES}
+    files[UNIFI_UNIT] = unit.read_bytes()
+    files[f"{UNIFI_DOC}/config.toml.example"] = config_bytes
+    files.update({f"{UNIFI_DOC}/{name}": data for name, data in docs.items()})
+    unifi = stage / unifi_name
+    _make_unifi(unifi, version, files)
+    checksums[unifi_name] = _sha256_file(unifi)
 
-    for name, data in package_bytes.items():
-        (stage / name).write_bytes(data)
     (stage / "provenance.txt").write_bytes(provenance_bytes)
-    checksum_lines = [f"{_sha256(data)}  {name}" for name, data in sorted(package_bytes.items())]
+    checksum_lines = [f"{digest}  {name}" for name, digest in sorted(checksums.items())]
     checksum_lines.append(f"{_sha256(provenance_bytes)}  provenance.txt")
     (stage / "SHA256SUMS").write_text("\n".join(checksum_lines) + "\n")
 
@@ -654,24 +712,24 @@ def verify(directory: Path, tag: str) -> None:
             if not data_members[path][1] & 0o100:
                 raise VerificationError(f"{name}: not executable: {path}")
 
-    raw_unifi = (directory / unifi_name).read_bytes()
-    if not raw_unifi.startswith(b"\x1f\x8b"):
-        raise VerificationError(f"{unifi_name}: not a gzip tar archive")
-    unifi = _read_tar_gz_bytes(raw_unifi, unifi_name, VerificationError)
-    _verify_common_members(unifi, unifi_name)
-    for required in (
-        "install.sh", "easytier.service", "config.toml.example",
-        "bin/easytier-core", "bin/easytier-cli",
-        "licenses/EasyTier-LICENSE", "licenses/GPL-3.0", "licenses/NOTICE",
-        "licenses/PACKAGER-LICENSE", "licenses/provenance.txt",
-    ):
-        _require_file(unifi, required, unifi_name)
-    _check_elf_arch(_require_file(unifi, "bin/easytier-core", unifi_name), UNIFI_ARCH[0], f"{unifi_name}:easytier-core", VerificationError)
-    _check_elf_arch(_require_file(unifi, "bin/easytier-cli", unifi_name), UNIFI_ARCH[0], f"{unifi_name}:easytier-cli", VerificationError)
-    if unifi["install.sh"][1] & 0o100 == 0:
-        raise VerificationError(f"{unifi_name}: install.sh is not executable")
-    if unifi["licenses/provenance.txt"][0] != provenance_bytes:
+    package = directory / unifi_name
+    control = _deb_files(package, "--ctrl-tarfile", {"control": 0o644})["control"]
+    for key, value in (("Package", UNIFI_PACKAGE_NAME), ("Version", version),
+                       ("Architecture", UNIFI_DEB_ARCH), ("Depends", "systemd")):
+        prefix = f"{key}:".encode()
+        if [line for line in control.splitlines() if line.startswith(prefix)] != [
+            f"{key}: {value}".encode(),
+        ]:
+            raise VerificationError(f"{unifi_name}: control {key} mismatch")
+    unifi = _deb_files(package, "--fsys-tarfile", UNIFI_FILE_MODES)
+    for path in UNIFI_BINARIES:
+        _check_elf_arch(unifi[path], UNIFI_ARCH[0], f"{unifi_name}:{path}", VerificationError)
+    if unifi[f"{UNIFI_DOC}/provenance.txt"] != provenance_bytes:
         raise VerificationError(f"{unifi_name}: embedded provenance mismatch")
+    for name in UNIFI_LICENSES:
+        digest = _sha256(unifi[f"{UNIFI_DOC}/{name}"])
+        if f"sha256:{digest}" != values[f"license.{name}"]:
+            raise VerificationError(f"{unifi_name}: embedded {name} digest mismatch")
 
 
 def main(argv: list[str] | None = None) -> int:

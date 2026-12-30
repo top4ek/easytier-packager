@@ -1,0 +1,22 @@
+[Unit]
+Description=EasyTier mesh VPN
+Documentation=https://github.com/EasyTier/EasyTier
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/data/easytier
+ConditionPathExists=/dev/net/tun
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/test -c /dev/net/tun
+ExecStartPre=/usr/bin/test -s /data/easytier/config.toml
+ExecStartPre=/usr/bin/test -r /data/easytier/config.toml
+ExecStartPre=/bin/sh -c 'exec /usr/bin/easytier-core --check-config -c /data/easytier/config.toml >/dev/null 2>&1'
+ExecStart=/usr/bin/easytier-core -c /data/easytier/config.toml
+WorkingDirectory=/data/easytier
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
