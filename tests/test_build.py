@@ -384,6 +384,27 @@ class BuildTests(unittest.TestCase):
                     path.write_bytes(original)
                     sums.write_text(original_sums)
 
+    def test_publisher_rejects_mismatched_or_non_utf8_provenance(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        provenance = out / "provenance.txt"
+        sums = out / "SHA256SUMS"
+        original = provenance.read_bytes()
+        original_sums = sums.read_text()
+
+        for changed, error in (
+            (original.replace(b"\n", b"\r\n"), "embedded provenance mismatch"),
+            (original + b"note=\xff\n", "provenance.txt is not valid UTF-8"),
+        ):
+            with self.subTest(error=error):
+                provenance.write_bytes(changed)
+                sums.write_text(original_sums.replace(
+                    f"{sha256(original)}  provenance.txt", f"{sha256(changed)}  provenance.txt"))
+                with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                    with self.assertRaisesRegex(buildmod.VerificationError, error):
+                        publish(TAG)
+
     def test_verify_rejects_bundled_license_that_disagrees_with_provenance(self):
         out = self.build()
         sums = out / "SHA256SUMS"
