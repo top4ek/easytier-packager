@@ -14,7 +14,7 @@ class Publication(unittest.TestCase):
     def test_only_our_unpublished_draft_can_be_resumed(self):
         tag = 'v2.7.2-1'
         self.assertIsNone(draft_for(tag, []))
-        release = dict(tag_name=tag, draft=True, name=tag, id=17)
+        release = dict(tag_name=tag, draft=True, name=tag, id=17, prerelease=False)
         self.assertEqual(draft_for(tag, [release]), 17)
         with self.assertRaises(ValueError):
             draft_for(tag, [dict(release, draft=False)])
@@ -140,6 +140,24 @@ class PublishWorkflow(unittest.TestCase):
             'list', 'get', 'publish',
         ])
 
+    def test_prerelease_draft_blocks_upload_and_publication(self):
+        self.lists = [[self.previous, dict(self.draft, prerelease=True)], self.visible()]
+        self.details = [self.detail(self.assets[:1]), self.detail(self.assets)]
+
+        with self.assertRaisesRegex(ValueError, 'prerelease'):
+            publish(self.tag)
+
+        self.assertEqual(self.operations, ['list'])
+
+    def test_prerelease_detail_blocks_upload(self):
+        self.lists = [self.visible()] * 2
+        self.details = [self.detail([], prerelease=True), self.detail(self.assets)]
+
+        with self.assertRaisesRegex(ValueError, 'prerelease'):
+            publish(self.tag)
+
+        self.assertEqual(self.operations, ['list', 'get'])
+
     def test_permanent_absence_stops_at_deadline_then_next_run_resumes(self):
         self.lists = [[self.previous]] * 11
         with self.assertRaisesRegex(RuntimeError, r'v2\.7\.2-2 .*60\.0s.*rerun'):
@@ -172,6 +190,7 @@ class PublishWorkflow(unittest.TestCase):
              subprocess.CalledProcessError, 'non-zero exit'),
             ([dict(self.draft, draft=False)], ValueError, 'overwrite'),
             ([dict(self.draft, name='other')], ValueError, 'overwrite'),
+            ([dict(self.draft, prerelease=True)], ValueError, 'prerelease'),
             ([dict(self.previous, tag_name='v2.7.3-1')], ValueError, 'Stale'),
             ([dict(self.draft, id=18)], ValueError, 'changed'),
             ([self.draft, dict(self.draft, id=18)], ValueError, 'Conflicting'),
@@ -202,6 +221,17 @@ class PublishWorkflow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Draft changed'):
             publish(self.tag)
         self.assertEqual(self.operations, ['list', 'get', 'list', 'get'])
+
+    def test_prerelease_detail_after_upload_blocks_publication(self):
+        self.lists = [self.visible()] * 2
+        self.details = [self.detail(self.assets[:1]), self.detail(self.assets, prerelease=True)]
+
+        with self.assertRaisesRegex(ValueError, 'prerelease'):
+            publish(self.tag)
+
+        self.assertEqual(self.operations, [
+            'list', 'get', ('upload', self.tag, Path('dist/router.ipk')), 'list', 'get',
+        ])
 
     def test_bad_existing_asset_stops_before_upload(self):
         self.lists = [self.visible()]
