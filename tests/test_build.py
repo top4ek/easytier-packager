@@ -72,13 +72,16 @@ class BuildTests(unittest.TestCase):
         self.write_file(self.root / "licenses/EasyTier-LICENSE", "LGPL test\n")
         self.write_file(self.root / "licenses/GPL-3.0", "GPL test\n")
         self.write_file(self.root / "licenses/NOTICE", "NOTICE test\n")
-        self.write_file(self.root / "entware/data/opt/etc/init.d/S99easytier", "#!/bin/sh\n", 0o755)
-        self.write_file(self.root / "entware/data/opt/share/easytier/service.sh", "#!/bin/sh\n", 0o755)
+        for path in (
+            "entware/data/opt/etc/init.d/S99easytier",
+            "entware/data/opt/share/easytier/service.sh",
+            "entware/control/postinst", "entware/control/prerm",
+            "unifi/install.sh", "unifi/easytier.service",
+        ):
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO / path, target)
         self.write_file(self.root / "entware/data/opt/etc/easytier/config.toml.example", "stale\n")
-        self.write_file(self.root / "entware/control/postinst", "#!/bin/sh\nexit 0\n", 0o755)
-        self.write_file(self.root / "entware/control/prerm", "#!/bin/sh\nexit 0\n", 0o755)
-        self.write_file(self.root / "unifi/install.sh", "#!/bin/sh\nexit 0\n", 0o755)
-        self.write_file(self.root / "unifi/easytier.service", "[Unit]\n", 0o644)
         self.write_file(self.root / "unifi/README.md", "# internal readme\n")
         self.binaries = {}
         self.write_upstream()
@@ -771,6 +774,46 @@ class BuildTests(unittest.TestCase):
                     with self.assertRaisesRegex(buildmod.VerificationError, "easytier-cli.*ELF"):
                         publish(TAG)
 
+    def test_publisher_rejects_modified_lifecycle_files_with_valid_checksums(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        sums = out / "SHA256SUMS"
+        original_sums = sums.read_text()
+        ipk_name = f"easytier_{VERSION}_mips-3.4.ipk"
+
+        # Keep Installed-Size unchanged for the IPK data members.
+        def change_bytes(data):
+            return b"!" + data[1:]
+
+        for package, layer, member in (
+            (ipk_name, "./control.tar.gz", "./postinst"),
+            (ipk_name, "./control.tar.gz", "./prerm"),
+            (ipk_name, "./data.tar.gz", "./opt/etc/init.d/S99easytier"),
+            (ipk_name, "./data.tar.gz", "./opt/share/easytier/service.sh"),
+            (UNIFI_NAME, None, "install.sh"),
+            (UNIFI_NAME, None, "easytier.service"),
+        ):
+            with self.subTest(package=package, member=member):
+                path = out / package
+                original = path.read_bytes()
+                if layer is None:
+                    changed = self.replace_tar_member(original, member, change_bytes)
+                else:
+                    changed = self.replace_tar_member(
+                        original, layer, lambda raw: self.replace_tar_member(raw, member, change_bytes))
+                path.write_bytes(changed)
+                sums.write_text(original_sums.replace(
+                    f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
+                try:
+                    with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                        with self.assertRaisesRegex(buildmod.VerificationError, "differs from source") as error:
+                            publish(TAG)
+                    self.assertIn(member, str(error.exception))
+                finally:
+                    path.write_bytes(original)
+                    sums.write_text(original_sums)
+
     def test_build_is_deterministic(self):
         first = self.build(dist=self.tmp / "dist1")
         second = self.build(dist=self.tmp / "dist2")
@@ -801,6 +844,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(list(target.iterdir()), [])
 
     def test_cli_builds_to_requested_dist(self):
+        self.write_file(self.root / "unifi/easytier.service", "[Unit]\nDescription=Custom fixture\n")
         cli_dist = self.tmp / "cli-dist"
         result = subprocess.run(
             [
@@ -816,7 +860,9 @@ class BuildTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual({p.name for p in cli_dist.iterdir()}, RELEASE_FILES)
-        self.assertIsNone(buildmod.verify(cli_dist, TAG))
+        buildmod.verify(cli_dist, TAG, root=self.root)
+        with self.assertRaisesRegex(buildmod.VerificationError, "easytier.service differs from source"):
+            buildmod.verify(cli_dist, TAG)
 
 
 class RepositoryAssetTests(unittest.TestCase):

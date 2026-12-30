@@ -538,7 +538,7 @@ def build(tag: str, *, root: Path = ROOT, dist: Path | None = None, upstream: Pa
         stage = work_path / "stage"
         stage.mkdir()
         _build_into(stage, tag, root, upstream_dir)
-        verify(stage, tag)
+        verify(stage, tag, root=root)
         _publish_stage(stage, dist)
     return dist
 
@@ -596,7 +596,21 @@ def _verify_bundled_licenses(members: dict[str, tuple[bytes | None, int, bool, s
             raise VerificationError(f"{label}: license digest mismatch: {path}")
 
 
-def verify(directory: Path, tag: str) -> None:
+def _read_source_files(root: Path, paths: tuple[str, ...]) -> dict[str, bytes]:
+    try:
+        return {path: (root / path).read_bytes() for path in paths}
+    except OSError as exc:
+        raise VerificationError(f"cannot read lifecycle source: {exc}") from exc
+
+
+def _verify_source_files(members: dict[str, tuple[bytes | None, int, bool, str]],
+                         sources: dict[str, bytes], label: str) -> None:
+    for path, expected in sources.items():
+        if _require_file(members, path, label) != expected:
+            raise VerificationError(f"{label}: {path} differs from source")
+
+
+def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
     try:
         upstream_tag, version = parse_tag(tag)
     except BuildError as exc:
@@ -671,6 +685,12 @@ def verify(directory: Path, tag: str) -> None:
     if unexpected:
         raise VerificationError(f"unexpected provenance fields: {sorted(unexpected)!r}")
 
+    control_sources = _read_source_files(root / "entware/control", ("./postinst", "./prerm"))
+    entware_sources = _read_source_files(root / "entware/data", (
+        "./opt/etc/init.d/S99easytier", "./opt/share/easytier/service.sh",
+    ))
+    unifi_sources = _read_source_files(root / "unifi", ("install.sh", "easytier.service"))
+
     examples: dict[str, bytes] = {}
     unifi_upstream_arch = UNIFI_ARCH[0]
     shared_binaries: dict[str, bytes] = {}
@@ -689,20 +709,22 @@ def verify(directory: Path, tag: str) -> None:
             raise VerificationError(f"{name}: bad debian-binary")
         control_label = f"{name}:control"
         control_members = _read_tar_gz_bytes(_require_file(outer, "./control.tar.gz", name), control_label, VerificationError)
-        _verify_archive_layout(control_members, ("./control", "./postinst", "./prerm"), control_label,
-                               executables=("./postinst", "./prerm"))
+        _verify_archive_layout(control_members, ("./control", *control_sources), control_label,
+                               executables=tuple(control_sources))
+        _verify_source_files(control_members, control_sources, control_label)
         data_label = f"{name}:data"
         data_members = _read_tar_gz_bytes(_require_file(outer, "./data.tar.gz", name), data_label, VerificationError)
         license_prefix = "./opt/share/licenses/easytier"
         _verify_archive_layout(data_members, (
             "./opt/bin/easytier-core", "./opt/bin/easytier-cli",
-            "./opt/etc/init.d/S99easytier", "./opt/share/easytier/service.sh",
+            *entware_sources,
             "./opt/etc/easytier/config.toml.example", f"{license_prefix}/provenance.txt",
             *(f"{license_prefix}/{license_name}" for license_name in _LICENSE_INPUTS),
         ), data_label, executables=(
             "./opt/bin/easytier-core", "./opt/bin/easytier-cli",
-            "./opt/etc/init.d/S99easytier", "./opt/share/easytier/service.sh",
+            *entware_sources,
         ))
+        _verify_source_files(data_members, entware_sources, data_label)
         payload_bytes = sum(len(data) for data, _mode, _is_dir, _link in data_members.values() if data is not None)
         if _require_file(control_members, "./control", control_label) != _control_text(version, arch, payload_bytes):
             raise VerificationError(f"{name}: control metadata does not match the generated package metadata")
@@ -720,10 +742,11 @@ def verify(directory: Path, tag: str) -> None:
         raise VerificationError(f"{unifi_name}: not a gzip tar archive")
     unifi = _read_tar_gz_bytes(raw_unifi, unifi_name, VerificationError)
     _verify_archive_layout(unifi, (
-        "install.sh", "easytier.service", "config.toml.example",
+        *unifi_sources, "config.toml.example",
         "bin/easytier-core", "bin/easytier-cli", "licenses/provenance.txt",
         *(f"licenses/{license_name}" for license_name in _LICENSE_INPUTS),
     ), unifi_name, executables=("install.sh", "bin/easytier-core", "bin/easytier-cli"))
+    _verify_source_files(unifi, unifi_sources, unifi_name)
     examples[unifi_name] = _require_file(unifi, "config.toml.example", unifi_name)
     for tool, entware_binary in shared_binaries.items():
         binary = _require_file(unifi, f"bin/{tool}", unifi_name)
