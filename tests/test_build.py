@@ -585,7 +585,7 @@ class BuildTests(unittest.TestCase):
                         publish(TAG)
                 self.assertIn(key.decode(), str(rejected.exception))
 
-    def test_publisher_rejects_ambiguous_ipk_control_with_valid_checksums(self):
+    def test_publisher_rejects_noncanonical_ipk_control_with_valid_checksums(self):
         out = self.build()
         self.addCleanup(os.chdir, Path.cwd())
         os.chdir(out.parent)
@@ -594,23 +594,30 @@ class BuildTests(unittest.TestCase):
         original = package.read_bytes()
         original_sums = sums.read_text()
 
-        for change, error in (
-            (lambda data: b"Version: 0.0.0-1\n" + data, "duplicate control field"),
-            (lambda data: data + b"pAcKaGe: other\n", "duplicate control field"),
-            (lambda data: data + b"\nPackage: easytier\n", "malformed control field"),
-            (lambda data: data + b"not a field\n", "malformed control field"),
-            (lambda data: data.replace(b"Architecture:", b"Architecture :"), "malformed control field"),
-            (lambda data: data + b"Notes: hidden\x00data\n", "malformed control field"),
-            (lambda data: data + b"Notes: \xff\n", "control metadata is not valid UTF-8"),
+        for case, change in (
+            ("duplicate version", lambda data: b"Version: 0.0.0-1\n" + data),
+            ("case-insensitive duplicate", lambda data: data + b"pAcKaGe: other\n"),
+            ("second paragraph", lambda data: data + b"\nPackage: easytier\n"),
+            ("malformed line", lambda data: data + b"not a field\n"),
+            ("space before colon", lambda data: data.replace(b"Architecture:", b"Architecture :")),
+            ("NUL", lambda data: data + b"Notes: hidden\x00data\n"),
+            ("invalid UTF-8", lambda data: data + b"Notes: \xff\n"),
+            ("unexpected dependency", lambda data: data + b"Depends: unrelated-package\n"),
+            ("unexpected conflict", lambda data: data + b"Conflicts: unrelated-package\n"),
+            ("missing field", lambda data: data.replace(b"Section: net\n", b"")),
+            ("changed field", lambda data: data.replace(b"Section: net\n", b"Section: games\n")),
+            ("wrong installed size", lambda data: b"\n".join(
+                b"Installed-Size: 0" if line.startswith(b"Installed-Size: ") else line
+                for line in data.split(b"\n"))),
         ):
-            with self.subTest(error=error, change=change):
+            with self.subTest(case=case):
                 changed = self.replace_tar_member(
                     original, "./control.tar.gz", lambda data: self.replace_tar_member(data, "./control", change))
                 package.write_bytes(changed)
                 sums.write_text(original_sums.replace(
                     f"{sha256(original)}  {package.name}", f"{sha256(changed)}  {package.name}"))
                 with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
-                    with self.assertRaisesRegex(buildmod.VerificationError, error) as rejected:
+                    with self.assertRaisesRegex(buildmod.VerificationError, "control metadata does not match") as rejected:
                         publish(TAG)
                 self.assertIn(package.name, str(rejected.exception))
 
