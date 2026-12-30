@@ -34,11 +34,26 @@ UNIFI_NAME = f"easytier-unifi_{VERSION}_arm64.tar.gz"
 RELEASE_FILES = IPK_NAMES | {UNIFI_NAME, "SHA256SUMS", "provenance.txt"}
 
 
-def make_elf(bits=64, endian=1, machine=183, marker=b"binary"):
+def make_elf(bits=64, endian=1, machine=183, marker=b"binary", *, kind=2):
     ident = b"\x7fELF" + bytes([1 if bits == 32 else 2, endian, 1]) + bytes(9)
     order = "<" if endian == 1 else ">"
-    header = ident + struct.pack(order + "HHI", 2, machine, 1) + bytes(48)
+    layout = "HHIIIIIHHHHHH" if bits == 32 else "HHIQQQIHHHHHH"
+    header = ident + struct.pack(
+        order + layout, kind, machine, 1, 0, 0, 0, 0, 52 if bits == 32 else 64, 0, 0, 0, 0, 0)
     return header + marker
+
+
+def invalid_elf_headers(binary, header_size):
+    byteorder = "big" if binary[5] == 2 else "little"
+    size_offset = 40 if header_size == 52 else 52
+    return {
+        "truncated after machine": binary[:20],
+        "truncated": binary[:header_size - 1],
+        "relocatable": binary[:16] + (1).to_bytes(2, byteorder) + binary[18:],
+        "bad ident version": binary[:6] + b"\x00" + binary[7:],
+        "bad header version": binary[:20] + bytes(4) + binary[24:],
+        "bad declared size": binary[:size_offset] + bytes(2) + binary[size_offset + 2:],
+    }
 
 
 def sha256(data):
@@ -79,7 +94,7 @@ class BuildTests(unittest.TestCase):
         upstream.mkdir(parents=True, exist_ok=True)
         for arch, (zip_arch, bits, endian, machine) in TARGETS.items():
             core = make_elf(bits, endian, machine, f"core-{arch}".encode())
-            cli = make_elf(bits, endian, machine, f"cli-{arch}".encode())
+            cli = make_elf(bits, endian, machine, f"cli-{arch}".encode(), kind=3)
             if override and zip_arch in override:
                 core = override[zip_arch].get("core", core)
                 cli = override[zip_arch].get("cli", cli)
@@ -228,6 +243,15 @@ class BuildTests(unittest.TestCase):
         self.write_upstream(override={"mipsel": {"core": make_elf(64, 1, 183, b"wrong")}})
         with self.assertRaisesRegex(buildmod.BuildError, "mipsel"):
             self.build()
+
+    def test_build_rejects_invalid_executable_elf_headers(self):
+        for case, binary in invalid_elf_headers(make_elf(), 64).items():
+            with self.subTest(case=case):
+                self.write_upstream(override={"aarch64": {"core": binary}})
+                out = self.tmp / case
+                with self.assertRaisesRegex(buildmod.BuildError, "easytier-core.*ELF"):
+                    self.build(dist=out)
+                self.assertFalse(out.exists())
 
     def test_rejects_upstream_checksum_mismatch(self):
         zpath = self.upstream / f"easytier-linux-mipsel-{UPSTREAM}.zip"
@@ -718,6 +742,27 @@ class BuildTests(unittest.TestCase):
                     finally:
                         path.write_bytes(original)
                         sums.write_text(original_sums)
+
+    def test_publisher_rejects_invalid_executable_elf_headers_before_github_calls(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        name = f"easytier_{VERSION}_mips-3.4.ipk"
+        package = out / name
+        sums = out / "SHA256SUMS"
+        original = package.read_bytes()
+        original_sums = sums.read_text()
+        for case, binary in invalid_elf_headers(self.binaries["mips"]["cli"], 52).items():
+            with self.subTest(case=case):
+                changed = self.replace_tar_member(
+                    original, "./data.tar.gz", lambda data: self.replace_tar_member(
+                        data, "./opt/bin/easytier-cli", lambda _: binary))
+                package.write_bytes(changed)
+                sums.write_text(original_sums.replace(
+                    f"{sha256(original)}  {name}", f"{sha256(changed)}  {name}"))
+                with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                    with self.assertRaisesRegex(buildmod.VerificationError, "easytier-cli.*ELF"):
+                        publish(TAG)
 
     def test_build_is_deterministic(self):
         first = self.build(dist=self.tmp / "dist1")
