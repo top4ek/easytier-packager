@@ -60,7 +60,10 @@ def _write_payload(payload: Path, files: dict[str, tuple[bytes, int]]) -> None:
         Path(directory).chmod(0o755)
 
 
-def build(tag: str, *, dist: Path, upstream: Path | None = None) -> Path:
+def build(tag: str, *, dist: Path, upstream: Path | None = None,
+          sign_key: Path | None = None, sign_pubkey: Path | None = None) -> Path:
+    if (sign_key is None) != (sign_pubkey is None):
+        raise router.BuildError("--sign-key and --sign-pubkey must be used together")
     upstream_tag, version = router.parse_tag(tag)
     base, revision = version.rsplit("-", 1)
     apk_version = f"{base}-r{revision}"
@@ -99,11 +102,18 @@ def build(tag: str, *, dist: Path, upstream: Path | None = None) -> Path:
         stage = work / "stage"
         stage.mkdir()
         package = stage / f"easytier-{apk_version}-{ARCH}.apk"
+        signing_args = ("--sign-key", str(sign_key)) if sign_key is not None else ()
         _apk("mkpkg", "--xattrs=no", "-F", str(payload), "-o", str(package),
              "-I", "name:easytier", "-I", f"version:{apk_version}", "-I", f"arch:{ARCH}",
              "-I", "description:EasyTier mesh VPN core and CLI", "-I", "license:LGPL-3.0-only",
-             "-I", f"url:https://github.com/{router.UPSTREAM_REPO}")
-        _apk("verify", "--allow-untrusted", str(package))
+             "-I", f"url:https://github.com/{router.UPSTREAM_REPO}", *signing_args)
+        if sign_pubkey is None:
+            _apk("verify", "--allow-untrusted", str(package))
+        else:
+            keys = work / "keys"
+            keys.mkdir()
+            (keys / "easytier.rsa.pub").write_bytes(sign_pubkey.read_bytes())
+            _apk("verify", "--keys-dir", str(keys), str(package))
         (stage / "provenance.txt").write_bytes(provenance)
         (stage / "SHA256SUMS").write_text(
             f"{router._sha256_file(package)}  {package.name}\n"
@@ -118,9 +128,12 @@ def main() -> int:
     parser.add_argument("tag", help="packager tag (for example v2.7.2-1)")
     parser.add_argument("--dist", type=Path, required=True, help="fresh output directory")
     parser.add_argument("--upstream", type=Path, help="trusted local upstream assets and commit for an offline build")
+    parser.add_argument("--sign-key", type=Path, help="private APK signing key (requires --sign-pubkey)")
+    parser.add_argument("--sign-pubkey", type=Path, help="expected public key (requires --sign-key)")
     args = parser.parse_args()
     try:
-        print(build(args.tag, dist=args.dist, upstream=args.upstream))
+        print(build(args.tag, dist=args.dist, upstream=args.upstream,
+                    sign_key=args.sign_key, sign_pubkey=args.sign_pubkey))
     except (router.BuildError, OSError, UnicodeError) as exc:
         print(f"Alpine build failed: {exc}", file=sys.stderr)
         return 1
