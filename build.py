@@ -173,8 +173,13 @@ def _read_tar_gz_bytes(data: bytes, label: str, error=BuildError) -> dict[str, t
     except (tarfile.TarError, OSError, EOFError) as exc:
         raise error(f"{label}: invalid gzip tar archive: {exc}") from exc
     members: dict[str, tuple[bytes | None, int, bool, str]] = {}
+    seen_paths: set[PurePosixPath] = set()
     with archive:
-        for info in archive.getmembers():
+        for info in archive:
+            path = PurePosixPath(info.name)
+            if path in seen_paths:
+                raise error(f"{label}: duplicate tar entry {info.name!r}")
+            seen_paths.add(path)
             if info.isdir():
                 members[info.name] = (None, info.mode, True, "")
             elif info.isfile():
