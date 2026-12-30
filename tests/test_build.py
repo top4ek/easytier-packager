@@ -100,6 +100,16 @@ class BuildTests(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
             return {m.name: (m, tf.extractfile(m).read() if m.isfile() else None) for m in tf.getmembers()}
 
+    def replace_tar_member(self, raw, name, replace):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            for member, (info, data) in self.read_tar(raw).items():
+                if member == name:
+                    data = replace(data)
+                    info.size = len(data)
+                archive.addfile(info, io.BytesIO(data) if data is not None else None)
+        return buffer.getvalue()
+
     def test_incomplete_service_cannot_be_published(self):
         (self.root / "entware/data/opt/share/easytier/service.sh").unlink()
         with self.assertRaises(buildmod.VerificationError):
@@ -327,16 +337,6 @@ class BuildTests(unittest.TestCase):
         sums = out / "SHA256SUMS"
         original_sums = sums.read_text().splitlines()
 
-        def replace_member(raw, name, replace):
-            buffer = io.BytesIO()
-            with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-                for member, (info, data) in self.read_tar(raw).items():
-                    if member == name:
-                        data = replace(data)
-                        info.size = len(data)
-                    archive.addfile(info, io.BytesIO(data) if data is not None else None)
-            return buffer.getvalue()
-
         def previous_revision(data):
             return b"Previous revision\n" + data
 
@@ -346,10 +346,11 @@ class BuildTests(unittest.TestCase):
             for license_name in ("EasyTier-LICENSE", "GPL-3.0", "NOTICE", "PACKAGER-LICENSE"):
                 with self.subTest(package=package, license=license_name):
                     if package == UNIFI_NAME:
-                        changed = replace_member(original, f"licenses/{license_name}", previous_revision)
+                        changed = self.replace_tar_member(original, f"licenses/{license_name}", previous_revision)
                     else:
-                        changed = replace_member(original, "./data.tar.gz", lambda data: replace_member(
-                            data, f"./opt/share/licenses/easytier/{license_name}", previous_revision))
+                        changed = self.replace_tar_member(
+                            original, "./data.tar.gz", lambda data: self.replace_tar_member(
+                                data, f"./opt/share/licenses/easytier/{license_name}", previous_revision))
                     path.write_bytes(changed)
                     sums.write_text("\n".join(
                         f"{sha256(changed)}  {package}" if line.split("  ", 1)[1] == package else line
@@ -362,6 +363,43 @@ class BuildTests(unittest.TestCase):
                     finally:
                         path.write_bytes(original)
                         sums.write_text("\n".join(original_sums) + "\n")
+
+    def test_build_rejects_invalid_shared_config_example(self):
+        for index, example in enumerate((b"instance_name = [\n", b'instance_name = "\xff"\n')):
+            with self.subTest(example=example):
+                self.write_file(self.root / "config.toml.example", example)
+                out = self.tmp / f"invalid-example-{index}"
+                with self.assertRaisesRegex(buildmod.VerificationError, "not valid UTF-8 TOML"):
+                    self.build(dist=out)
+                self.assertFalse(out.exists())
+
+    def test_verify_rejects_inconsistent_config_examples_even_with_valid_checksums(self):
+        out = self.build()
+        sums = out / "SHA256SUMS"
+        original_sums = sums.read_text()
+
+        def different_example(_):
+            return b'instance_name = "another-router"\n'
+
+        for package in sorted(IPK_NAMES | {UNIFI_NAME}):
+            with self.subTest(package=package):
+                path = out / package
+                original = path.read_bytes()
+                if package == UNIFI_NAME:
+                    changed = self.replace_tar_member(original, "config.toml.example", different_example)
+                else:
+                    changed = self.replace_tar_member(
+                        original, "./data.tar.gz", lambda data: self.replace_tar_member(
+                            data, "./opt/etc/easytier/config.toml.example", different_example))
+                path.write_bytes(changed)
+                sums.write_text(original_sums.replace(
+                    f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
+                try:
+                    with self.assertRaisesRegex(buildmod.VerificationError, "config.toml.example differs"):
+                        buildmod.verify(out, TAG)
+                finally:
+                    path.write_bytes(original)
+                    sums.write_text(original_sums)
 
     def test_build_is_deterministic(self):
         first = self.build(dist=self.tmp / "dist1")
