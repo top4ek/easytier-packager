@@ -13,3 +13,5 @@ class ReleaseSelection(unittest.TestCase):
         self.assertIsNone(next_tag('v2.7.1', releases, rebuild=True))
         self.assertEqual(next_tag('v2.7.10', releases), 'v2.7.10-1')
         self.assertEqual(next_tag('v2.7.2', releases, rebuild=True), 'v2.7.2-3')
+        releases.append(dict(tag_name='v2.7.2-3', name='v2.7.2-3', draft=True, prerelease=False))
+        self.assertEqual(next_tag('v2.7.2', releases), 'v2.7.2-3')

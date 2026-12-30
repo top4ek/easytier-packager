@@ -41,9 +41,8 @@ recorded pid is alive and `/proc/<pid>/cmdline` contains the exact
 
 ## Upgrade and removal
 
-- Upgrade while running: `prerm upgrade` stops the service and records that it
-  was running; `postinst configure` validates the new core/config/TUN and
-  restarts only that previously running instance, reporting failure non-zero.
+- `prerm upgrade` records whether the service is running without stopping it.
+  `postinst configure` validates the new core, configuration and TUN before restarting a running service.
 - Upgrade of a stopped service or fresh install never starts it.
 - `/opt/etc/easytier/config.toml`, secrets and the enablement marker are never
   overwritten or deleted; user data is kept on package removal.

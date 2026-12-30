@@ -188,6 +188,16 @@ class InstallTests(UnifiFixture):
 
 
 class UpgradeTests(UnifiFixture):
+    def test_failed_file_replacement_restores_previous_binary(self):
+        self.installed(core="core-v1")
+        archive = self.make_archive(core="core-v2")
+        copy = self.stub_bin / "cp"
+        copy.write_text('#!/bin/sh\ncase "$1" in */bin/easytier-cli) exit 1;; esac\nexec /bin/cp "$@"\n')
+        copy.chmod(0o755)
+        result = self.run_installer(archive, "upgrade")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("core-v1", (self.bin_dir / "easytier-core").read_text())
+
     def test_upgrade_preserves_config_secrets_and_restarts_only_running_service(self):
         self.installed(core="core-v1")
         custom_config = "# my secret\n[network_identity]\nnetwork_name = \"prod\"\nnetwork_secret = \"top-secret\"\n"
@@ -276,6 +286,15 @@ class UpgradeTests(UnifiFixture):
 
 
 class ServiceControlTests(UnifiFixture):
+    def test_failed_disable_keeps_boot_state(self):
+        archive = self.installed()
+        self.config.write_text("dhcp = true\n")
+        self.run_installer(archive, "enable").check_returncode()
+        (self.stub_state / "fail-once").write_text("disable")
+        result = self.run_installer(archive, "disable")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.data / "state/enabled").read_text().strip(), "enabled")
+
     def test_start_requires_explicit_enablement(self):
         archive = self.installed()
         self.config.write_text("network_name = \"x\"\n")
@@ -443,6 +462,8 @@ class UninstallTests(UnifiFixture):
         extra = self.data / "secrets" / "private.key"
         extra.parent.mkdir(parents=True)
         extra.write_text("private")
+        state = self.data / "state" / "identity"
+        state.write_text("keep")
         self.run_installer(self.make_archive(), "enable")
         self.run_installer(self.make_archive(), "start")
         self.stub_log.write_text("")
@@ -457,6 +478,7 @@ class UninstallTests(UnifiFixture):
         self.assertEqual(self.config.read_text(), "network_secret = \"keep-me\"\n")
         self.assertTrue(extra.is_file())
         self.assertEqual(extra.read_text(), "private")
+        self.assertEqual(state.read_text(), "keep")
         self.assertFalse((self.stub_state / "active").exists())
         self.assertFalse((self.stub_state / "enabled").exists())
         commands = self.commands()

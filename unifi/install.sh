@@ -135,9 +135,10 @@ validate_runtime() {
 
 df_cp() {
     tmp="$2.tmp.$$"
-    cp "$1" "$tmp"
-    chmod "$3" "$tmp"
-    mv -f "$tmp" "$2"
+    if ! cp "$1" "$tmp" || ! chmod "$3" "$tmp" || ! mv -f "$tmp" "$2"; then
+        rm -f "$tmp"
+        return 1
+    fi
 }
 
 backup_one() {
@@ -163,6 +164,7 @@ backup_existing() {
     backup_one "$BIN_DIR/easytier-cli" "$BACKUP_DIR/cli"
     backup_one "$UNIT_FILE" "$BACKUP_DIR/unit"
     backup_one "$PERSIST_UNIT" "$BACKUP_DIR/persist_unit"
+    backup_one "$EXAMPLE_FILE" "$BACKUP_DIR/example"
     backup_one "$ENABLED_MARKER" "$BACKUP_DIR/enabled"
 }
 
@@ -173,6 +175,7 @@ rollback() {
         restore_one "$UNIT_FILE" "$BACKUP_DIR/unit"
         restore_one "$PERSIST_UNIT" "$BACKUP_DIR/persist_unit"
         restore_one "$ENABLED_MARKER" "$BACKUP_DIR/enabled"
+        restore_one "$EXAMPLE_FILE" "$BACKUP_DIR/example"
         rm -rf "$BACKUP_DIR"
         BACKUP_DIR=""
     else
@@ -202,6 +205,7 @@ do_install() {
 
     mkdir -p "$BIN_DIR" "$STATE_DIR" "$SYSTEMD_DIR"
     backup_existing
+    trap 'rollback' EXIT
 
     df_cp "$SCRIPT_DIR/bin/easytier-core" "$BIN_DIR/easytier-core" 755
     df_cp "$SCRIPT_DIR/bin/easytier-cli" "$BIN_DIR/easytier-cli" 755
@@ -210,6 +214,7 @@ do_install() {
     df_cp "$SCRIPT_DIR/easytier.service" "$PERSIST_UNIT" 644
 
     if ! systemctl daemon-reload; then
+        trap - EXIT
         rollback
         die "systemctl daemon-reload failed; rollback complete"
     fi
@@ -222,15 +227,18 @@ do_install() {
 
     if [ "$WAS_ACTIVE" = "true" ]; then
         if ! validate_runtime; then
+            trap - EXIT
             rollback
             die "new installation failed validation; rollback complete"
         fi
         if ! systemctl restart "$SERVICE"; then
+            trap - EXIT
             rollback
             die "failed to restart $SERVICE; rollback complete"
         fi
     fi
 
+    trap - EXIT
     if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
         rm -rf "$BACKUP_DIR"
         BACKUP_DIR=""
@@ -290,9 +298,9 @@ do_enable() {
 do_disable() {
     require_systemctl
     if service_active; then
-        systemctl stop "$SERVICE" >/dev/null 2>&1 || true
+        do_stop
     fi
-    systemctl disable "$SERVICE" >/dev/null 2>&1 || true
+    systemctl disable "$SERVICE" || die "failed to disable $SERVICE"
     write_enabled_state disabled
     log "disabled $SERVICE at boot"
 }
@@ -329,14 +337,15 @@ do_repair() {
 do_uninstall() {
     require_systemctl
     if service_active; then
-        systemctl stop "$SERVICE" >/dev/null 2>&1 || true
+        do_stop
     fi
     if service_enabled; then
-        systemctl disable "$SERVICE" >/dev/null 2>&1 || true
+        systemctl disable "$SERVICE" || die "failed to disable $SERVICE"
     fi
     rm -f "$UNIT_FILE" "$PERSIST_UNIT"
-    rm -rf "$BIN_DIR" "$STATE_DIR"
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    rm -f "$BIN_DIR/easytier-core" "$BIN_DIR/easytier-cli" "$ENABLED_MARKER" "$EXAMPLE_FILE"
+    rmdir --ignore-fail-on-non-empty "$BIN_DIR" "$STATE_DIR" 2>/dev/null || true
+    systemctl daemon-reload || die "systemctl daemon-reload failed"
     log "uninstalled EasyTier; kept $CONFIG_FILE and other data in $DATA_DIR"
 }
 

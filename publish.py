@@ -7,16 +7,19 @@ from pathlib import Path
 import subprocess
 import sys
 
-from versions import releases
+from versions import next_tag, releases
 
 
 def draft_for(tag, existing):
+    draft = None
     for release in existing:
         if release['tag_name'] == tag:
             if not release['draft'] or release['name'] != tag:
                 raise ValueError(f'Refusing to overwrite release {tag}')
-            return release['id']
-    return None
+            draft = release['id']
+    if next_tag(tag.rsplit('-', 1)[0], existing, rebuild=True) != tag:
+        raise ValueError(f'Stale or out-of-order package revision: {tag}')
+    return draft
 
 
 def check_upload(expected, assets):
@@ -44,11 +47,15 @@ def publish(tag):
         draft = draft_for(tag, releases())
         if draft is None:
             raise RuntimeError('Created draft is not visible')
-    subprocess.run(['gh', 'release', 'upload', tag, '--clobber', *files], check=True)
     endpoint = 'repos/{owner}/{repo}/releases/' + str(draft)
     release = json.loads(subprocess.check_output(['gh', 'api', endpoint]))
-    if draft_for(tag, [release]) != draft:
+    uploaded = {asset['name'] for asset in release['assets']}
+    missing = [path for path in files if path.name not in uploaded]
+    if missing:
+        subprocess.run(['gh', 'release', 'upload', tag, *missing], check=True)
+    if draft_for(tag, releases()) != draft:
         raise ValueError('Draft changed during upload')
+    release = json.loads(subprocess.check_output(['gh', 'api', endpoint]))
     check_upload(expected, release['assets'])
     subprocess.run(['gh', 'api', '--silent', '-X', 'PATCH', endpoint, '-F', 'draft=false',
                     '-f', 'target_commitish=' + target, '-f', 'make_latest=true',

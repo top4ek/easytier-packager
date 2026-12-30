@@ -11,6 +11,9 @@ class Publication(unittest.TestCase):
         self.assertEqual(draft_for(tag, [release]), 17)
         with self.assertRaises(ValueError):
             draft_for(tag, [dict(release, draft=False)])
+        newer = dict(tag_name='v2.7.3-1', draft=False, prerelease=False)
+        with self.assertRaises(ValueError):
+            draft_for(tag, [release, newer])
 
     def test_partial_corrupt_or_unexpected_upload_cannot_go_live(self):
         files = {'router.ipk': 'sha256:abc'}

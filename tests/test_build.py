@@ -55,6 +55,7 @@ class BuildTests(unittest.TestCase):
         self.write_file(self.root / "licenses/GPL-3.0", "GPL test\n")
         self.write_file(self.root / "licenses/NOTICE", "NOTICE test\n")
         self.write_file(self.root / "entware/data/opt/etc/init.d/S99easytier", "#!/bin/sh\n", 0o755)
+        self.write_file(self.root / "entware/data/opt/share/easytier/service.sh", "#!/bin/sh\n")
         self.write_file(self.root / "entware/data/opt/etc/easytier/config.toml.example", "stale\n")
         self.write_file(self.root / "entware/control/postinst", "#!/bin/sh\nexit 0\n", 0o755)
         self.write_file(self.root / "entware/control/prerm", "#!/bin/sh\nexit 0\n", 0o755)
@@ -97,6 +98,12 @@ class BuildTests(unittest.TestCase):
     def read_tar(self, data):
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
             return {m.name: (m, tf.extractfile(m).read() if m.isfile() else None) for m in tf.getmembers()}
+
+    def test_incomplete_service_cannot_be_published(self):
+        (self.root / "entware/data/opt/share/easytier/service.sh").unlink()
+        with self.assertRaises(buildmod.VerificationError):
+            self.build()
+        self.assertFalse(self.dist.exists())
 
     def test_builds_exact_release_file_set_and_verifies(self):
         out = self.build()
@@ -152,6 +159,7 @@ class BuildTests(unittest.TestCase):
                 "./opt/bin/easytier-cli",
                 "./opt/etc/easytier/config.toml.example",
                 "./opt/etc/init.d/S99easytier",
+                "./opt/share/easytier/service.sh",
                 "./opt/share/licenses/easytier/EasyTier-LICENSE",
                 "./opt/share/licenses/easytier/GPL-3.0",
                 "./opt/share/licenses/easytier/NOTICE",
