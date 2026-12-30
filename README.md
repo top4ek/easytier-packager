@@ -35,6 +35,7 @@ Pull requests build without publishing.
 Only the publication job receives write access.
 A failed upload leaves an unpublished draft that the next attempt can resume.
 A draft marked as a prerelease is not resumed by the stable publisher; if it blocks the intended tag, inspect it in GitHub before retrying.
+Before uploading, the workflow rejects missing or unexpected entries inside the Entware IPKs and UniFi archive, even if the package checksums match.
 The workflow checks uploaded SHA-256 digests before publishing the complete set.
 Checksums detect corruption, not compromise of the upstream account.
 
