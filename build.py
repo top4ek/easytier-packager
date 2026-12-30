@@ -187,6 +187,11 @@ def _read_tar_gz_bytes(data: bytes, label: str, error=BuildError) -> dict[str, t
             if path in seen_paths:
                 raise error(f"{label}: duplicate tar entry {info.name!r}")
             seen_paths.add(path)
+            if info.uid != 0 or info.gid != 0 or info.uname or info.gname:
+                raise error(
+                    f"{label}: unexpected tar ownership for {info.name!r}: "
+                    f"uid={info.uid}, gid={info.gid}, uname={info.uname!r}, gname={info.gname!r}"
+                )
             if info.isdir():
                 members[info.name] = (None, info.mode, True, "")
             elif info.isfile():
