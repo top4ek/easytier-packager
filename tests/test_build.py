@@ -58,7 +58,7 @@ class BuildTests(unittest.TestCase):
         self.write_file(self.root / "licenses/GPL-3.0", "GPL test\n")
         self.write_file(self.root / "licenses/NOTICE", "NOTICE test\n")
         self.write_file(self.root / "entware/data/opt/etc/init.d/S99easytier", "#!/bin/sh\n", 0o755)
-        self.write_file(self.root / "entware/data/opt/share/easytier/service.sh", "#!/bin/sh\n")
+        self.write_file(self.root / "entware/data/opt/share/easytier/service.sh", "#!/bin/sh\n", 0o755)
         self.write_file(self.root / "entware/data/opt/etc/easytier/config.toml.example", "stale\n")
         self.write_file(self.root / "entware/control/postinst", "#!/bin/sh\nexit 0\n", 0o755)
         self.write_file(self.root / "entware/control/prerm", "#!/bin/sh\nexit 0\n", 0o755)
@@ -387,7 +387,7 @@ class BuildTests(unittest.TestCase):
                     path.write_bytes(original)
                     sums.write_text(original_sums)
 
-    def test_publisher_rejects_unexpected_executable_modes_with_valid_checksums(self):
+    def test_publisher_rejects_unexpected_archive_modes_with_valid_checksums(self):
         out = self.build()
         self.addCleanup(os.chdir, Path.cwd())
         os.chdir(out.parent)
@@ -395,15 +395,24 @@ class BuildTests(unittest.TestCase):
         original_sums = sums.read_text()
         ipk_name = f"easytier_{VERSION}_mips-3.4.ipk"
 
-        for package, layer, member, mode in (
-            (ipk_name, "./control.tar.gz", "./postinst", 0o4755),
-            (ipk_name, "./control.tar.gz", "./prerm", 0o6755),
-            (ipk_name, "./data.tar.gz", "./opt/bin/easytier-core", 0o775),
-            (ipk_name, "./data.tar.gz", "./opt/bin/easytier-cli", 0o700),
-            (ipk_name, "./data.tar.gz", "./opt/etc/init.d/S99easytier", 0o777),
-            (UNIFI_NAME, None, "install.sh", 0o4777),
-            (UNIFI_NAME, None, "bin/easytier-core", 0o644),
-            (UNIFI_NAME, None, "bin/easytier-cli", 0o644),
+        for package, layer, member, mode, expected in (
+            (ipk_name, None, "./debian-binary", 0o600, "0644"),
+            (ipk_name, "./control.tar.gz", "./control", 0o664, "0644"),
+            (ipk_name, "./control.tar.gz", "./postinst", 0o4755, "0755"),
+            (ipk_name, "./control.tar.gz", "./prerm", 0o6755, "0755"),
+            (ipk_name, "./data.tar.gz", "./opt/bin", 0o777, "0755"),
+            (ipk_name, "./data.tar.gz", "./opt/bin/easytier-core", 0o775, "0755"),
+            (ipk_name, "./data.tar.gz", "./opt/bin/easytier-cli", 0o700, "0755"),
+            (ipk_name, "./data.tar.gz", "./opt/etc/init.d/S99easytier", 0o777, "0755"),
+            (ipk_name, "./data.tar.gz", "./opt/share/easytier/service.sh", 0o775, "0755"),
+            (ipk_name, "./data.tar.gz", "./opt/etc/easytier/config.toml.example", 0o600, "0644"),
+            (UNIFI_NAME, None, "install.sh", 0o4777, "0755"),
+            (UNIFI_NAME, None, "bin/easytier-core", 0o644, "0755"),
+            (UNIFI_NAME, None, "bin/easytier-cli", 0o644, "0755"),
+            (UNIFI_NAME, None, "licenses", 0o644, "0755"),
+            (UNIFI_NAME, None, "licenses/NOTICE", 0o755, "0644"),
+            (UNIFI_NAME, None, "licenses/provenance.txt", 0o666, "0644"),
+            (UNIFI_NAME, None, "easytier.service", 0o666, "0644"),
         ):
             with self.subTest(package=package, member=member, mode=oct(mode)):
                 path = out / package
@@ -418,7 +427,7 @@ class BuildTests(unittest.TestCase):
                     f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
                 try:
                     with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
-                        with self.assertRaisesRegex(buildmod.VerificationError, "expected mode 0755") as error:
+                        with self.assertRaisesRegex(buildmod.VerificationError, f"expected mode {expected}") as error:
                             publish(TAG)
                     self.assertIn(member, str(error.exception))
                 finally:
