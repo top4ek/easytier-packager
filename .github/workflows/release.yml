@@ -54,6 +54,22 @@ jobs:
           compression-level: 0
           retention-days: 1
 
+  alpine:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test offline APK lifecycle on Alpine 3.24
+        run: |
+          docker build --tag easytier-alpine-test - <<'DOCKERFILE'
+          FROM alpine:3.24
+          RUN apk add --no-cache python3
+          DOCKERFILE
+          docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e PYTHONDONTWRITEBYTECODE=1 \
+            easytier-alpine-test python3 -m unittest discover -s tests -p test_alpine.py -v
+
   publish:
     needs: build
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.tag != ''
