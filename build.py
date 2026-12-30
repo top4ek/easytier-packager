@@ -649,12 +649,23 @@ def verify(directory: Path, tag: str) -> None:
         for script in ("./postinst", "./prerm"):
             if not control_members[script][1] & 0o100:
                 raise VerificationError(f"{name}: control script not executable: {script}")
-        control_text = _require_file(control_members, "./control", name).decode()
-        fields = {}
-        for line in control_text.splitlines():
-            if ":" in line:
-                key, value = line.split(":", 1)
-                fields[key.strip()] = value.strip()
+        try:
+            control_text = _require_file(control_members, "./control", name).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise VerificationError(f"{name}: control metadata is not valid UTF-8") from exc
+        fields: dict[str, str] = {}
+        seen_fields: set[str] = set()
+        # IPK control generated here is a single paragraph of unfolded, LF-delimited fields.
+        for line_number, line in enumerate(control_text.removesuffix("\n").split("\n"), 1):
+            match = re.fullmatch(r"([A-Za-z][A-Za-z0-9-]*):([^\x00-\x08\x0a-\x1f\x7f]*)", line)
+            if not match:
+                raise VerificationError(f"{name}: malformed control field at line {line_number}")
+            key, value = match.groups()
+            normalized = key.lower()
+            if normalized in seen_fields:
+                raise VerificationError(f"{name}: duplicate control field: {key}")
+            seen_fields.add(normalized)
+            fields[key] = value.strip()
         if fields.get("Package") != PACKAGE_NAME or fields.get("Version") != version or fields.get("Architecture") != arch:
             raise VerificationError(f"{name}: control metadata mismatch")
         data_label = f"{name}:data"
