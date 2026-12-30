@@ -16,6 +16,8 @@ This verifies the official release archive against GitHub release metadata and t
 
 This build writes only `easytier-<version>-r<revision>-x86_64.apk`, `provenance.txt` and `SHA256SUMS`. The scheduled Entware/UniFi publisher does not consume it. To publish Alpine alongside those packages, coordinate with [the release integration gate](https://github.com/top4ek/easytier-packager/issues/21): change the producer, verifier's exact expected set, publisher and download docs together, and add offline APK lifecycle verification to that gate.
 
+To download a CI build without publishing a release, run **Alpine APK** from Actions on the repository's `main` branch, then download and extract `easytier-alpine-x86_64` from the successful run. The artifact contains the exact `2.7.2-r2` APK tested as an offline upgrade on Alpine 3.24, plus `provenance.txt` and `SHA256SUMS`. Pull requests also run this check; use a trusted `main` run for installation, not an unreviewed PR. The artifact expires after seven days.
+
 ## Install offline and activate explicitly
 
 No signing key is needed for manual installation. Transfer all three output files from a build you trust. A checksum detects corruption, but does not authenticate a download: never use `--allow-untrusted` for an APK from an unverified source. Run these commands as root, from the output directory:
