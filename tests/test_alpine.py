@@ -1,12 +1,17 @@
 import hashlib
 import os
 import shutil
+import signal
+import stat
 import struct
 import subprocess
 import tempfile
+import time
 import unittest
 import zipfile
+from grp import getgrnam
 from pathlib import Path
+from pwd import getpwnam
 
 import alpine
 import build
@@ -84,50 +89,156 @@ class TestAlpine(unittest.TestCase):
                 alpine.build(TAG, dist=rejected, upstream=upstream)
             self.assertFalse(rejected.exists())
 
-    @unittest.skipUnless(os.geteuid() == 0 and shutil.which("apk"), "requires root and Alpine apk-tools 3")
-    def test_manual_install_upgrade_and_remove_without_a_key(self):
+    @unittest.skipUnless(os.environ.get("EASYTIER_ALPINE_UPSTREAM"), "requires a disposable Alpine OpenRC container")
+    def test_manual_install_named_services_upgrade_and_remove(self):
+        etc = Path("/etc/easytier")
+        init = Path("/etc/init.d")
+        beacon = "easytier.beacon"
+        client = "easytier.client-1"
+        tun = Path("/dev/net/tun")
+        secret = "local-integration-test-secret"
+        upstream = Path(os.environ["EASYTIER_ALPINE_UPSTREAM"])
+
+        def run(*args, check=True):
+            result = subprocess.run(args, timeout=15, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if check and result.returncode:
+                self.fail(f"{args} exited {result.returncode}:\n{result.stdout}")
+            return result
+
+        def rpc_available(port):
+            return run("easytier-cli", "-p", f"127.0.0.1:{port}", "node", "info", check=False).returncode == 0
+
+        def child(name):
+            value = Path(f"/run/openrc/options/{name}/child_pid")
+            return int(value.read_text())
+
+        def eventually(description, predicate):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if predicate():
+                    return
+                time.sleep(0.1)
+            self.fail(f"Timed out waiting for {description}")
+
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            upstream = fixture_upstream(root)
-            system = root / "system"
-            system.mkdir()
-            apk = ["apk", "--root", str(system), "--network=no"]
-            config = system / "etc/easytier/config.toml"
-            runlevel = system / "etc/runlevels/default"
-            enabled = runlevel / "easytier"
-            installed_files = ("usr/bin/easytier-core", "usr/bin/easytier-cli", "etc/init.d/easytier",
-                               "etc/easytier/config.toml.example")
+            apk = ("apk", "--network=no")
 
             def package(revision):
-                dist = alpine.build(f"v2.7.2-{revision}", dist=root / f"r{revision}", upstream=upstream)
+                dist = alpine.build(f"v2.7.2-{revision}", dist=Path(temp) / f"r{revision}", upstream=upstream)
                 subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=dist, check=True)
                 return str(dist / f"easytier-2.7.2-r{revision}-x86_64.apk")
 
             first = package(1)
-            install = [*apk, "add", "--initdb"]
-            untrusted = subprocess.run([*install, first], capture_output=True, text=True)
+            untrusted = run(*apk, "add", first, check=False)
             self.assertNotEqual(untrusted.returncode, 0)
-            self.assertIn("UNTRUSTED", untrusted.stderr)
-            subprocess.run([*install, "--allow-untrusted", first], check=True)
-            for name in installed_files:
-                self.assertTrue((system / name).is_file(), name)
-            self.assertFalse(config.exists())
-            self.assertFalse(runlevel.exists())
+            self.assertIn("UNTRUSTED", untrusted.stdout)
+            run(*apk, "add", "--allow-untrusted", first)
+            user = getpwnam("easytier")
+            group = getgrnam("easytier")
+            self.assertNotEqual(user.pw_uid, 0)
+            self.assertEqual(user.pw_gid, group.gr_gid)
+            self.assertEqual((etc.stat().st_uid, etc.stat().st_gid, stat.S_IMODE(etc.stat().st_mode)),
+                             (0, group.gr_gid, 0o750))
+            self.assertEqual(list(etc.iterdir()), [etc / "config.toml.example"])
+            self.assertFalse(any(Path("/etc/runlevels").glob("*/easytier*")))
+            for binary in ("easytier-core", "easytier-cli"):
+                self.assertIn("2.7.2", run(binary, "--version").stdout)
+            self.assertEqual(run("getcap", "/usr/bin/easytier-core").stdout, "")
 
-            config.write_text('network_name = "local"\n')
-            config.chmod(0o600)
-            runlevel.mkdir(parents=True)
-            enabled.symlink_to("../../init.d/easytier")
+            def config(name, text):
+                path = etc / f"{name.split('.', 1)[1]}.toml"
+                path.write_text(text)
+                path.chmod(0o640)
+                os.chown(path, 0, group.gr_gid)
+                return path
 
-            subprocess.run([*apk, "add", "--allow-untrusted", package(2)], check=True)
-            subprocess.run([*apk, "info", "--exists", "easytier=2.7.2-r2"], check=True)
-            self.assertEqual(config.read_text(), 'network_name = "local"\n')
-            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(os.readlink(enabled), "../../init.d/easytier")
+            def reject(name, diagnostic):
+                result = run("rc-service", name, "start", check=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(diagnostic, result.stdout)
+                self.assertNotIn(secret, result.stdout)
 
-            enabled.unlink()  # The administrator removes the runlevel entry before uninstalling.
-            subprocess.run([*apk, "del", "easytier"], check=True)
-            for name in installed_files:
-                self.assertFalse((system / name).exists(), name)
-            self.assertEqual(config.read_text(), 'network_name = "local"\n')
-            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+            for name in (beacon, client, "easytier.", "easytier.bad$name", "easytier..test"):
+                (init / name).symlink_to("easytier")
+            # Alpine excludes networking from automatic dependency startup in Docker.
+            run("rc-service", "networking", "start")
+            for name in ("easytier", "easytier.", "easytier.bad$name", "easytier..test"):
+                reject(name, "named instance")
+            reject(beacon, "Missing configuration")
+            beacon_cfg = config(beacon, f'network_secret = "{secret}\n')
+            reject(beacon, "Invalid configuration")
+
+            self.assertFalse(tun.exists())
+            beacon_text = (
+                'instance_name = "beacon"\nrpc_portal = "127.0.0.1:15881"\n'
+                'listeners = ["faketcp://127.0.0.1:11011"]\n'
+                f'[network_identity]\nnetwork_name = "alpine-test"\nnetwork_secret = "{secret}"\n'
+                '[flags]\nno_tun = true\n'
+            )
+            config(beacon, beacon_text)
+            run("rc-service", beacon, "start")
+            eventually("beacon RPC", lambda: rpc_available(15881))
+            beacon_pid = child(beacon)
+
+            tun.parent.mkdir(exist_ok=True)
+            os.mknod(tun, stat.S_IFCHR | 0o666, os.makedev(10, 200))
+            tun.chmod(0o666)
+            client_text = (
+                'instance_name = "client"\nipv4 = "10.42.0.2/24"\ndhcp = false\n'
+                'rpc_portal = "127.0.0.1:15882"\nlisteners = []\n'
+                '[[peer]]\nuri = "faketcp://127.0.0.1:11011"\n'
+                f'[network_identity]\nnetwork_name = "alpine-test"\nnetwork_secret = "{secret}"\n'
+                '[flags]\ndev_name = "et-test"\n'
+            )
+            client_cfg = config(client, client_text)
+            run("rc-service", client, "start")
+            eventually("client RPC", lambda: rpc_available(15882))
+            eventually("client TUN address", lambda: "10.42.0.2/24" in
+                       run("ip", "-4", "addr", "show", "et-test", check=False).stdout)
+            eventually("FakeTCP peer", lambda: "faketcp" in
+                       run("easytier-cli", "-p", "127.0.0.1:15882", "peer", "list", check=False).stdout)
+            for name in (beacon, client):
+                status = dict(line.split(":\t", 1) for line in Path(f"/proc/{child(name)}/status").read_text().splitlines()
+                              if ":\t" in line)
+                self.assertEqual([int(uid) for uid in status["Uid"].split()], [user.pw_uid] * 4)
+                for field in ("CapEff", "CapAmb"):
+                    self.assertEqual(int(status[field], 16), (1 << 12) | (1 << 13))
+
+            run("rc-update", "add", client, "default")
+            enabled = Path("/etc/runlevels/default") / client
+            run("rc-service", client, "stop")
+            self.assertFalse(rpc_available(15882))
+            self.assertEqual(child(beacon), beacon_pid)
+            self.assertTrue(rpc_available(15881))
+            run("openrc", "--no-stop", "default")
+            eventually("client RPC after runlevel start", lambda: rpc_available(15882))
+            previous_client = child(client)
+            os.kill(previous_client, signal.SIGKILL)
+            eventually("client RPC after supervised respawn", lambda: rpc_available(15882))
+            self.assertNotEqual(child(client), previous_client)
+            run("rc-service", client, "restart")
+            eventually("client RPC after restart", lambda: rpc_available(15882))
+            self.assertEqual(child(beacon), beacon_pid)
+            self.assertTrue(rpc_available(15881))
+            for name in (client, beacon):
+                run("rc-service", name, "stop")
+
+            run(*apk, "add", "--allow-untrusted", package(2))
+            run(*apk, "info", "--exists", "easytier=2.7.2-r2")
+            self.assertEqual(getpwnam("easytier").pw_uid, user.pw_uid)
+            self.assertEqual((etc.stat().st_gid, stat.S_IMODE(etc.stat().st_mode)), (group.gr_gid, 0o750))
+            self.assertTrue(enabled.is_symlink())
+            for path, text in ((beacon_cfg, beacon_text), (client_cfg, client_text)):
+                self.assertEqual(path.read_text(), text)
+                self.assertEqual((path.stat().st_uid, path.stat().st_gid, stat.S_IMODE(path.stat().st_mode)),
+                                 (0, group.gr_gid, 0o640))
+            for name in (beacon, client):
+                self.assertEqual(os.readlink(init / name), "easytier")
+            run("rc-update", "del", client, "default")
+            for path in init.glob("easytier.*"):
+                path.unlink()
+            run(*apk, "del", "easytier")
+            self.assertFalse((init / "easytier").exists())
+            self.assertFalse(Path("/usr/bin/easytier-core").exists())
+            self.assertEqual(beacon_cfg.read_text(), beacon_text)
+            self.assertEqual(client_cfg.read_text(), client_text)

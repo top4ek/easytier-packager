@@ -1,0 +1,20 @@
+#!/usr/bin/python3
+"""Pass process-level RPC config to EasyTier 2.7.2 without logging the TOML."""
+
+import os
+import sys
+import tomllib
+
+core = "/usr/bin/easytier-core"
+config = sys.argv[1]
+args = [core, "--config-file", config, *sys.argv[2:]]
+try:
+    with open(config, "rb") as source:
+        rpc = tomllib.load(source).get("rpc_portal")
+    if rpc is not None:
+        if not isinstance(rpc, str) or not rpc or "\0" in rpc:
+            sys.exit("rpc_portal must be a non-empty string")
+        args.append(f"--rpc-portal={rpc}")
+    os.execv(core, args)
+except (OSError, ValueError):
+    sys.exit("Could not load configuration or execute easytier-core")

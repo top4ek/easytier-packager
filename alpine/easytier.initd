@@ -1,24 +1,45 @@
 #!/sbin/openrc-run
 
-command=/usr/bin/easytier-core
-config=/etc/easytier/config.toml
-command_args="-c ${config}"
-command_background=yes
-pidfile=/run/easytier.pid
+command=/usr/libexec/easytier/run
+command_user="easytier:easytier"
 directory=/etc/easytier
+supervisor=supervise-daemon
+respawn_delay=2
+respawn_max=3
+respawn_period=60
+capabilities="^cap_net_admin,^cap_net_raw"
+no_new_privs=yes
+umask=0077
+# Upstream output can include configuration values. Do not send it to the service logs.
+output_log=/dev/null
+error_log=/dev/null
 
 depend() {
     need net
 }
 
 start_pre() {
-    if [ ! -c /dev/net/tun ]; then
-        eerror "EasyTier requires /dev/net/tun"
+    case "$RC_SVCNAME" in
+        easytier.*) instance=${RC_SVCNAME#easytier.} ;;
+        *) instance= ;;
+    esac
+    case "$instance" in
+        ""|[!a-zA-Z0-9]*|*[!a-zA-Z0-9_-]*)
+            eerror "Use a named instance: easytier.<name>"
+            return 1
+            ;;
+    esac
+
+    config="$directory/$instance.toml"
+    if [ ! -f "$config" ] || [ -L "$config" ]; then
+        eerror "Missing configuration: create a regular file at $config"
         return 1
     fi
-    if [ ! -f "$config" ]; then
-        eerror "Create a private $config before starting EasyTier"
+    if ! (cd "$directory" && su -s /bin/sh -c "exec $command $config --check-config" easytier) \
+            >/dev/null 2>&1; then
+        eerror "Invalid configuration or unreadable file: $config"
         return 1
     fi
-    "$command" --check-config -c "$config"
+    command_args="$config"
+    pidfile="/run/$RC_SVCNAME.pid"
 }
