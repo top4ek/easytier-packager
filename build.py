@@ -280,9 +280,9 @@ def download_upstream(upstream_tag: str, dest: Path, *, arches: tuple[str, ...] 
     return dest
 
 
-def _read_sha256sums(path: Path, error=BuildError) -> dict[str, str]:
+def _read_sha256sums(path: Path) -> dict[str, str]:
     if not path.is_file():
-        raise error(f"missing upstream SHA256SUMS: {path}")
+        raise BuildError(f"missing upstream SHA256SUMS: {path}")
     sums: dict[str, str] = {}
     line_re = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
     for line_number, line in enumerate(path.read_text().splitlines(), 1):
@@ -290,10 +290,10 @@ def _read_sha256sums(path: Path, error=BuildError) -> dict[str, str]:
             continue
         match = line_re.fullmatch(line)
         if not match:
-            raise error(f"malformed SHA256SUMS line {line_number}: {line!r}")
+            raise BuildError(f"malformed SHA256SUMS line {line_number}: {line!r}")
         name = match.group(2)
         if name in sums:
-            raise error(f"duplicate SHA256SUMS entry: {name}")
+            raise BuildError(f"duplicate SHA256SUMS entry: {name}")
         sums[name] = match.group(1).lower()
     return sums
 
@@ -594,7 +594,21 @@ def verify(directory: Path, tag: str) -> None:
         if path.is_symlink() or not path.is_file():
             raise VerificationError(f"release entry is not a regular file: {name}")
 
-    sums = _read_sha256sums(directory / "SHA256SUMS", VerificationError)
+    # Unlike upstream manifests, our published records must use sha256sum's
+    # format: digest, one space, a text/binary flag, then the exact filename.
+    try:
+        manifest = (directory / "SHA256SUMS").read_bytes().decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise VerificationError("SHA256SUMS is not ASCII") from exc
+    sums: dict[str, str] = {}
+    for line_number, line in enumerate(manifest.removesuffix("\n").split("\n"), 1):
+        match = re.fullmatch(r"([0-9a-fA-F]{64}) [ *]([A-Za-z0-9._-]+)", line)
+        if not match:
+            raise VerificationError(f"malformed SHA256SUMS line {line_number}")
+        digest, name = match.groups()
+        if name in sums:
+            raise VerificationError(f"duplicate SHA256SUMS entry: {name}")
+        sums[name] = digest.lower()
     if set(sums) != names | {"provenance.txt"}:
         raise VerificationError("SHA256SUMS does not cover exactly the release packages and provenance.txt")
     for name, digest in sums.items():
