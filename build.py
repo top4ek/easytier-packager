@@ -637,11 +637,17 @@ def verify(directory: Path, tag: str) -> None:
         raise VerificationError("provenance missing upstream_commit")
     if values.get("upstream_source") != f"https://github.com/{UPSTREAM_REPO}/tree/{commit}":
         raise VerificationError("provenance upstream_source mismatch")
-    for key in ("asset.SHA256SUMS",
-                *(f"asset.easytier-linux-{arch}-{upstream_tag}.zip" for arch in UPSTREAM_ARCHES),
-                *(f"license.{name}" for name in _LICENSE_INPUTS)):
+    digest_keys = (
+        "asset.SHA256SUMS",
+        *(f"asset.easytier-linux-{arch}-{upstream_tag}.zip" for arch in UPSTREAM_ARCHES),
+        *(f"license.{name}" for name in _LICENSE_INPUTS),
+    )
+    for key in digest_keys:
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", values.get(key, "")):
             raise VerificationError(f"provenance missing digest for {key}")
+    unexpected = values.keys() - expected_provenance.keys() - {"upstream_commit", "upstream_source", *digest_keys}
+    if unexpected:
+        raise VerificationError(f"unexpected provenance fields: {sorted(unexpected)!r}")
 
     examples: dict[str, bytes] = {}
     unifi_upstream_arch = UNIFI_ARCH[0]
