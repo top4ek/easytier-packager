@@ -373,7 +373,8 @@ def _provenance(tag: str, version: str, upstream_tag: str, upstream_commit: str,
     return "\n".join(lines) + "\n"
 
 
-def _control_text(version: str, arch: str, installed_size_kb: int) -> bytes:
+def _control_text(version: str, arch: str, payload_bytes: int) -> bytes:
+    installed_size_kb = (payload_bytes + 1023) // 1024
     text = (
         f"Package: {PACKAGE_NAME}\n"
         f"Version: {version}\n"
@@ -392,9 +393,8 @@ def _control_text(version: str, arch: str, installed_size_kb: int) -> bytes:
 
 def _make_ipk(data_files: dict[str, tuple[str, bytes | str, int]], control_scripts: dict[str, tuple[str, bytes | str, int]],
               version: str, arch: str) -> bytes:
-    regular_data = {name: entry for name, entry in data_files.items() if entry[0] == "file"}
-    installed_size = (sum(len(payload) for _, payload, _ in regular_data.values()) + 1023) // 1024
-    control_bytes = _control_text(version, arch, installed_size)
+    payload_bytes = sum(len(payload) for kind, payload, _ in data_files.values() if kind == "file")
+    control_bytes = _control_text(version, arch, payload_bytes)
 
     control_entries: list[tuple[str, str, bytes | str | None, int]] = [
         ("./control", "file", control_bytes, 0o644),
@@ -691,25 +691,6 @@ def verify(directory: Path, tag: str) -> None:
         control_members = _read_tar_gz_bytes(_require_file(outer, "./control.tar.gz", name), control_label, VerificationError)
         _verify_archive_layout(control_members, ("./control", "./postinst", "./prerm"), control_label,
                                executables=("./postinst", "./prerm"))
-        try:
-            control_text = _require_file(control_members, "./control", name).decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise VerificationError(f"{name}: control metadata is not valid UTF-8") from exc
-        fields: dict[str, str] = {}
-        seen_fields: set[str] = set()
-        # IPK control generated here is a single paragraph of unfolded, LF-delimited fields.
-        for line_number, line in enumerate(control_text.removesuffix("\n").split("\n"), 1):
-            match = re.fullmatch(r"([A-Za-z][A-Za-z0-9-]*):([^\x00-\x08\x0a-\x1f\x7f]*)", line)
-            if not match:
-                raise VerificationError(f"{name}: malformed control field at line {line_number}")
-            key, value = match.groups()
-            normalized = key.lower()
-            if normalized in seen_fields:
-                raise VerificationError(f"{name}: duplicate control field: {key}")
-            seen_fields.add(normalized)
-            fields[key] = value.strip()
-        if fields.get("Package") != PACKAGE_NAME or fields.get("Version") != version or fields.get("Architecture") != arch:
-            raise VerificationError(f"{name}: control metadata mismatch")
         data_label = f"{name}:data"
         data_members = _read_tar_gz_bytes(_require_file(outer, "./data.tar.gz", name), data_label, VerificationError)
         license_prefix = "./opt/share/licenses/easytier"
@@ -722,6 +703,9 @@ def verify(directory: Path, tag: str) -> None:
             "./opt/bin/easytier-core", "./opt/bin/easytier-cli",
             "./opt/etc/init.d/S99easytier", "./opt/share/easytier/service.sh",
         ))
+        payload_bytes = sum(len(data) for data, _mode, _is_dir, _link in data_members.values() if data is not None)
+        if _require_file(control_members, "./control", control_label) != _control_text(version, arch, payload_bytes):
+            raise VerificationError(f"{name}: control metadata does not match the generated package metadata")
         examples[name] = _require_file(data_members, "./opt/etc/easytier/config.toml.example", name)
         core = _require_file(data_members, "./opt/bin/easytier-core", name)
         cli = _require_file(data_members, "./opt/bin/easytier-cli", name)
