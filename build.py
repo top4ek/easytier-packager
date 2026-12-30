@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -612,6 +613,7 @@ def verify(directory: Path, tag: str) -> None:
             raise VerificationError(f"provenance missing digest for {key}")
     provenance_bytes = provenance.encode()
 
+    examples: dict[str, bytes] = {}
     for arch, (upstream_arch, _spec) in IPK_ARCHES.items():
         name = ipk_names[arch]
         raw = (directory / name).read_bytes()
@@ -641,10 +643,10 @@ def verify(directory: Path, tag: str) -> None:
         _verify_common_members(data_members, f"{name}:data")
         for required in (
             "./opt/bin/easytier-core", "./opt/bin/easytier-cli",
-            "./opt/etc/easytier/config.toml.example",
             "./opt/etc/init.d/S99easytier", "./opt/share/easytier/service.sh",
         ):
             _require_file(data_members, required, name)
+        examples[name] = _require_file(data_members, "./opt/etc/easytier/config.toml.example", name)
         core = _require_file(data_members, "./opt/bin/easytier-core", name)
         cli = _require_file(data_members, "./opt/bin/easytier-cli", name)
         _check_elf_arch(core, upstream_arch, f"{name}:easytier-core", VerificationError)
@@ -660,15 +662,26 @@ def verify(directory: Path, tag: str) -> None:
     unifi = _read_tar_gz_bytes(raw_unifi, unifi_name, VerificationError)
     _verify_common_members(unifi, unifi_name)
     for required in (
-        "install.sh", "easytier.service", "config.toml.example",
+        "install.sh", "easytier.service",
         "bin/easytier-core", "bin/easytier-cli",
     ):
         _require_file(unifi, required, unifi_name)
+    examples[unifi_name] = _require_file(unifi, "config.toml.example", unifi_name)
     _check_elf_arch(_require_file(unifi, "bin/easytier-core", unifi_name), UNIFI_ARCH[0], f"{unifi_name}:easytier-core", VerificationError)
     _check_elf_arch(_require_file(unifi, "bin/easytier-cli", unifi_name), UNIFI_ARCH[0], f"{unifi_name}:easytier-cli", VerificationError)
     if unifi["install.sh"][1] & 0o100 == 0:
         raise VerificationError(f"{unifi_name}: install.sh is not executable")
     _verify_bundled_licenses(unifi, "licenses", unifi_name, provenance_bytes, values)
+
+    remaining = iter(examples.items())
+    reference_name, reference = next(remaining)
+    for name, example in remaining:
+        if example != reference:
+            raise VerificationError(f"{name}: config.toml.example differs from {reference_name}")
+    try:
+        tomllib.loads(reference.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise VerificationError(f"{reference_name}: config.toml.example is not valid UTF-8 TOML") from exc
 
 
 def main(argv: list[str] | None = None) -> int:
