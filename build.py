@@ -624,6 +624,8 @@ def verify(directory: Path, tag: str) -> None:
     provenance_bytes = provenance.encode()
 
     examples: dict[str, bytes] = {}
+    unifi_upstream_arch = UNIFI_ARCH[0]
+    shared_binaries: dict[str, bytes] = {}
     for arch, (upstream_arch, _spec) in IPK_ARCHES.items():
         name = ipk_names[arch]
         raw = (directory / name).read_bytes()
@@ -661,6 +663,8 @@ def verify(directory: Path, tag: str) -> None:
         cli = _require_file(data_members, "./opt/bin/easytier-cli", name)
         _check_elf_arch(core, upstream_arch, f"{name}:easytier-core", VerificationError)
         _check_elf_arch(cli, upstream_arch, f"{name}:easytier-cli", VerificationError)
+        if upstream_arch == unifi_upstream_arch:
+            shared_binaries.update({"easytier-core": core, "easytier-cli": cli})
         _verify_bundled_licenses(data_members, "./opt/share/licenses/easytier", name, provenance_bytes, values)
         for path in ("./opt/bin/easytier-core", "./opt/bin/easytier-cli", "./opt/etc/init.d/S99easytier"):
             if not data_members[path][1] & 0o100:
@@ -671,14 +675,14 @@ def verify(directory: Path, tag: str) -> None:
         raise VerificationError(f"{unifi_name}: not a gzip tar archive")
     unifi = _read_tar_gz_bytes(raw_unifi, unifi_name, VerificationError)
     _verify_common_members(unifi, unifi_name)
-    for required in (
-        "install.sh", "easytier.service",
-        "bin/easytier-core", "bin/easytier-cli",
-    ):
+    for required in ("install.sh", "easytier.service"):
         _require_file(unifi, required, unifi_name)
     examples[unifi_name] = _require_file(unifi, "config.toml.example", unifi_name)
-    _check_elf_arch(_require_file(unifi, "bin/easytier-core", unifi_name), UNIFI_ARCH[0], f"{unifi_name}:easytier-core", VerificationError)
-    _check_elf_arch(_require_file(unifi, "bin/easytier-cli", unifi_name), UNIFI_ARCH[0], f"{unifi_name}:easytier-cli", VerificationError)
+    for tool, entware_binary in shared_binaries.items():
+        binary = _require_file(unifi, f"bin/{tool}", unifi_name)
+        _check_elf_arch(binary, unifi_upstream_arch, f"{unifi_name}:{tool}", VerificationError)
+        if binary != entware_binary:
+            raise VerificationError(f"{unifi_name}: {tool} differs from the Entware AArch64 package")
     if unifi["install.sh"][1] & 0o100 == 0:
         raise VerificationError(f"{unifi_name}: install.sh is not executable")
     _verify_bundled_licenses(unifi, "licenses", unifi_name, provenance_bytes, values)

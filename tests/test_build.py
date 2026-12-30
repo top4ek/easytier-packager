@@ -11,10 +11,12 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 import build as buildmod  # noqa: E402
+from publish import publish  # noqa: E402
 
 TAG = "v2.7.2-1"
 VERSION = "2.7.2-1"
@@ -400,6 +402,39 @@ class BuildTests(unittest.TestCase):
                 finally:
                     path.write_bytes(original)
                     sums.write_text(original_sums)
+
+    def test_publisher_rejects_mismatched_aarch64_binaries_before_github_calls(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        sums = out / "SHA256SUMS"
+        original_sums = sums.read_text()
+        aarch64_ipk = f"easytier_{VERSION}_aarch64-3.10.ipk"
+
+        def different_binary(data):
+            return data + b"different build"
+
+        for package in (aarch64_ipk, UNIFI_NAME):
+            for tool in ("easytier-core", "easytier-cli"):
+                with self.subTest(package=package, tool=tool):
+                    path = out / package
+                    original = path.read_bytes()
+                    if package == UNIFI_NAME:
+                        changed = self.replace_tar_member(original, f"bin/{tool}", different_binary)
+                    else:
+                        changed = self.replace_tar_member(
+                            original, "./data.tar.gz", lambda data: self.replace_tar_member(
+                                data, f"./opt/bin/{tool}", different_binary))
+                    path.write_bytes(changed)
+                    sums.write_text(original_sums.replace(
+                        f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
+                    try:
+                        with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                            with self.assertRaisesRegex(buildmod.VerificationError, f"{tool} differs"):
+                                publish(TAG)
+                    finally:
+                        path.write_bytes(original)
+                        sums.write_text(original_sums)
 
     def test_build_is_deterministic(self):
         first = self.build(dist=self.tmp / "dist1")
