@@ -89,18 +89,25 @@ _ELF_SPECS.setdefault(UNIFI_ARCH[0], UNIFI_ARCH[1])
 
 def _check_elf_arch(data: bytes, upstream_arch: str, label: str, error=BuildError) -> None:
     expected = _ELF_SPECS[upstream_arch]
-    if len(data) < 20 or data[:4] != b"\x7fELF":
+    if len(data) < 24 or data[:4] != b"\x7fELF":
         raise error(f"{label}: not an ELF binary")
     elf_class, elf_data = data[4], data[5]
     if elf_class not in (1, 2) or elf_data not in (1, 2):
         raise error(f"{label}: unsupported ELF class/endianness")
     order = "<" if elf_data == 1 else ">"
-    machine = struct.unpack(order + "H", data[18:20])[0]
+    kind, machine, version = struct.unpack_from(order + "HHI", data, 16)
     actual = (elf_class, elf_data, machine)
     if actual != expected:
         want = ELF_NAMES.get(expected, str(expected))
         got = ELF_NAMES.get(actual, str(actual))
         raise error(f"ELF target mismatch in {label}: expected {want}, got {got}")
+    header_size, size_offset = (52, 40) if elf_class == 1 else (64, 52)
+    if len(data) < header_size:
+        raise error(f"{label}: truncated ELF header")
+    (declared_size,) = struct.unpack_from(order + "H", data, size_offset)
+    # ET_EXEC and ET_DYN (used by position-independent executables).
+    if kind not in (2, 3) or data[6] != 1 or version != 1 or declared_size != header_size:
+        raise error(f"{label}: invalid ELF executable header")
 
 
 def _is_readme(name: str) -> bool:
