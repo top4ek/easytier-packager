@@ -434,6 +434,33 @@ class BuildTests(unittest.TestCase):
                         publish(TAG)
                 self.assertIn(package.name, str(rejected.exception))
 
+    def test_publisher_rejects_malformed_release_checksums(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        sums = out / "SHA256SUMS"
+        original = sums.read_bytes()
+        first, rest = original.split(b"\n", 1)
+        digest, name = first.split(b"  ", 1)
+
+        for case, changed, error in (
+            ("tab separator", digest + b"\t" + name + b"\n" + rest, "malformed SHA256SUMS line 1"),
+            ("trailing space", first + b" \n" + rest, "malformed SHA256SUMS line 1"),
+            ("blank line", b"\n" + original, "malformed SHA256SUMS line 1"),
+            ("non-ASCII", first + b"\xff\n" + rest, "SHA256SUMS is not ASCII"),
+            ("duplicate", original + digest + b" *" + name + b"\n", "duplicate SHA256SUMS entry"),
+            ("missing", rest, "does not cover exactly"),
+            ("unexpected", original + digest + b"  extra.ipk\n", "does not cover exactly"),
+        ):
+            with self.subTest(case=case):
+                sums.write_bytes(changed)
+                with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                    with self.assertRaisesRegex(buildmod.VerificationError, error):
+                        publish(TAG)
+
+        sums.write_bytes(digest.upper() + b" *" + name + b"\n" + rest)
+        buildmod.verify(out, TAG)
+
     def test_verify_rejects_bundled_license_that_disagrees_with_provenance(self):
         out = self.build()
         sums = out / "SHA256SUMS"
