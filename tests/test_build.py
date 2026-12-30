@@ -102,13 +102,16 @@ class BuildTests(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
             return {m.name: (m, tf.extractfile(m).read() if m.isfile() else None) for m in tf.getmembers()}
 
-    def replace_tar_member(self, raw, name, replace):
+    def replace_tar_member(self, raw, name, replace=None, *, mode=None):
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
             for member, (info, data) in self.read_tar(raw).items():
                 if member == name:
-                    data = replace(data)
-                    info.size = len(data)
+                    if replace is not None:
+                        data = replace(data)
+                        info.size = len(data)
+                    if mode is not None:
+                        info.mode = mode
                 archive.addfile(info, io.BytesIO(data) if data is not None else None)
         return buffer.getvalue()
 
@@ -380,6 +383,44 @@ class BuildTests(unittest.TestCase):
                         with self.assertRaisesRegex(buildmod.VerificationError, "unexpected archive entry") as error:
                             publish(TAG)
                     self.assertIn(name, str(error.exception))
+                finally:
+                    path.write_bytes(original)
+                    sums.write_text(original_sums)
+
+    def test_publisher_rejects_unexpected_executable_modes_with_valid_checksums(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        sums = out / "SHA256SUMS"
+        original_sums = sums.read_text()
+        ipk_name = f"easytier_{VERSION}_mips-3.4.ipk"
+
+        for package, layer, member, mode in (
+            (ipk_name, "./control.tar.gz", "./postinst", 0o4755),
+            (ipk_name, "./control.tar.gz", "./prerm", 0o6755),
+            (ipk_name, "./data.tar.gz", "./opt/bin/easytier-core", 0o775),
+            (ipk_name, "./data.tar.gz", "./opt/bin/easytier-cli", 0o700),
+            (ipk_name, "./data.tar.gz", "./opt/etc/init.d/S99easytier", 0o777),
+            (UNIFI_NAME, None, "install.sh", 0o4777),
+            (UNIFI_NAME, None, "bin/easytier-core", 0o644),
+            (UNIFI_NAME, None, "bin/easytier-cli", 0o644),
+        ):
+            with self.subTest(package=package, member=member, mode=oct(mode)):
+                path = out / package
+                original = path.read_bytes()
+                if layer is None:
+                    changed = self.replace_tar_member(original, member, mode=mode)
+                else:
+                    changed = self.replace_tar_member(
+                        original, layer, lambda raw: self.replace_tar_member(raw, member, mode=mode))
+                path.write_bytes(changed)
+                sums.write_text(original_sums.replace(
+                    f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
+                try:
+                    with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                        with self.assertRaisesRegex(buildmod.VerificationError, "expected mode 0755") as error:
+                            publish(TAG)
+                    self.assertIn(member, str(error.exception))
                 finally:
                     path.write_bytes(original)
                     sums.write_text(original_sums)

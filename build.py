@@ -555,6 +555,14 @@ def _verify_archive_layout(members: dict[str, tuple[bytes | None, int, bool, str
             raise VerificationError(f"{label}: missing {name}")
 
 
+def _verify_executable_modes(members: dict[str, tuple[bytes | None, int, bool, str]],
+                             paths: tuple[str, ...], label: str) -> None:
+    for path in paths:
+        mode = members[path][1]
+        if mode != 0o755:
+            raise VerificationError(f"{label}: {path}: expected mode 0755, got {mode:04o}")
+
+
 def _require_file(members: dict[str, tuple[bytes | None, int, bool, str]], name: str, label: str) -> bytes:
     entry = members.get(name)
     if entry is None or entry[0] is None:
@@ -666,9 +674,7 @@ def verify(directory: Path, tag: str) -> None:
         control_label = f"{name}:control"
         control_members = _read_tar_gz_bytes(_require_file(outer, "./control.tar.gz", name), control_label, VerificationError)
         _verify_archive_layout(control_members, ("./control", "./postinst", "./prerm"), control_label)
-        for script in ("./postinst", "./prerm"):
-            if not control_members[script][1] & 0o100:
-                raise VerificationError(f"{name}: control script not executable: {script}")
+        _verify_executable_modes(control_members, ("./postinst", "./prerm"), control_label)
         try:
             control_text = _require_file(control_members, "./control", name).decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -705,9 +711,10 @@ def verify(directory: Path, tag: str) -> None:
         if upstream_arch == unifi_upstream_arch:
             shared_binaries.update({"easytier-core": core, "easytier-cli": cli})
         _verify_bundled_licenses(data_members, license_prefix, name, provenance_bytes, values)
-        for path in ("./opt/bin/easytier-core", "./opt/bin/easytier-cli", "./opt/etc/init.d/S99easytier"):
-            if not data_members[path][1] & 0o100:
-                raise VerificationError(f"{name}: not executable: {path}")
+        _verify_executable_modes(
+            data_members, ("./opt/bin/easytier-core", "./opt/bin/easytier-cli", "./opt/etc/init.d/S99easytier"),
+            data_label,
+        )
 
     raw_unifi = (directory / unifi_name).read_bytes()
     if not raw_unifi.startswith(b"\x1f\x8b"):
@@ -724,8 +731,7 @@ def verify(directory: Path, tag: str) -> None:
         _check_elf_arch(binary, unifi_upstream_arch, f"{unifi_name}:{tool}", VerificationError)
         if binary != entware_binary:
             raise VerificationError(f"{unifi_name}: {tool} differs from the Entware AArch64 package")
-    if unifi["install.sh"][1] & 0o100 == 0:
-        raise VerificationError(f"{unifi_name}: install.sh is not executable")
+    _verify_executable_modes(unifi, ("install.sh", "bin/easytier-core", "bin/easytier-cli"), unifi_name)
     _verify_bundled_licenses(unifi, "licenses", unifi_name, provenance_bytes, values)
 
     remaining = iter(examples.items())
