@@ -1,0 +1,15 @@
+import unittest
+
+from versions import next_tag
+
+
+class ReleaseSelection(unittest.TestCase):
+    def test_schedule_only_advances_stable_upstream(self):
+        releases = [dict(tag_name='v2.7.2-2', draft=False, prerelease=False),
+                    dict(tag_name='v2.8.0-1', draft=True, prerelease=False),
+                    dict(tag_name='v3.0.0-1', draft=False, prerelease=True)]
+        self.assertEqual(next_tag('v2.7.2', []), 'v2.7.2-1')
+        self.assertIsNone(next_tag('v2.7.2', releases))
+        self.assertIsNone(next_tag('v2.7.1', releases, rebuild=True))
+        self.assertEqual(next_tag('v2.7.10', releases), 'v2.7.10-1')
+        self.assertEqual(next_tag('v2.7.2', releases, rebuild=True), 'v2.7.2-3')

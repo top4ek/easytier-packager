@@ -1,0 +1,48 @@
+"""Select a package tag using GitHub Releases as the only state."""
+
+import argparse
+import json
+import re
+import subprocess
+
+
+VERSION = r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+
+
+def next_tag(upstream, releases, rebuild=False):
+    match = re.fullmatch(VERSION, upstream)
+    if not match:
+        raise ValueError(f'Unexpected stable release: {upstream}')
+    target = tuple(map(int, match.groups()))
+    revision = 0
+    for release in releases:
+        if release['draft'] or release['prerelease']:
+            continue
+        package = re.fullmatch(VERSION + r'-([1-9][0-9]*)', release['tag_name'])
+        if not package:
+            continue
+        *version, number = map(int, package.groups())
+        if tuple(version) > target:
+            return None
+        if tuple(version) == target:
+            revision = max(revision, number)
+    if not revision or rebuild:
+        return f'{upstream}-{revision + 1}'
+    return None
+
+
+def releases():
+    pages = subprocess.check_output([
+        'gh', 'api', 'repos/{owner}/{repo}/releases?per_page=100', '--paginate', '--slurp'
+    ])
+    return [release for page in json.loads(pages) for release in page]
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--rebuild', action='store_true')
+    args = parser.parse_args()
+    tag = subprocess.check_output([
+        'gh', 'release', 'view', '--repo', 'EasyTier/EasyTier', '--json', 'tagName', '--jq', '.tagName'
+    ], text=True).strip()
+    print(next_tag(tag, releases(), args.rebuild) or '')
