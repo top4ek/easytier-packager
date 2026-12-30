@@ -405,6 +405,41 @@ class BuildTests(unittest.TestCase):
                     with self.assertRaisesRegex(buildmod.VerificationError, error):
                         publish(TAG)
 
+    def test_publisher_rejects_unexpected_provenance_records(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        provenance = out / "provenance.txt"
+        original = provenance.read_bytes()
+        packages = {name: (out / name).read_bytes() for name in sorted(IPK_NAMES | {UNIFI_NAME})}
+        digest = b"sha256:" + b"a" * 64
+
+        for key, value in (
+            (b"asset.easytier-linux-x86_64-v2.7.2.zip", digest),
+            (b"license.EXTRA", digest),
+            (b"upstream_Release", b"https://example.invalid/release"),
+            (b"notes", b"unrecognized release metadata"),
+        ):
+            with self.subTest(key=key):
+                changed = original + key + b"=" + value + b"\n"
+                provenance.write_bytes(changed)
+                for name, raw in packages.items():
+                    if name == UNIFI_NAME:
+                        raw = self.replace_tar_member(raw, "licenses/provenance.txt", lambda _: changed)
+                    else:
+                        raw = self.replace_tar_member(
+                            raw, "./data.tar.gz", lambda data: self.replace_tar_member(
+                                data, "./opt/share/licenses/easytier/provenance.txt", lambda _: changed))
+                    (out / name).write_bytes(raw)
+                (out / "SHA256SUMS").write_text("".join(
+                    f"{sha256((out / name).read_bytes())}  {name}\n"
+                    for name in sorted(packages.keys() | {"provenance.txt"})))
+
+                with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                    with self.assertRaisesRegex(buildmod.VerificationError, "unexpected provenance") as rejected:
+                        publish(TAG)
+                self.assertIn(key.decode(), str(rejected.exception))
+
     def test_publisher_rejects_ambiguous_ipk_control_with_valid_checksums(self):
         out = self.build()
         self.addCleanup(os.chdir, Path.cwd())
