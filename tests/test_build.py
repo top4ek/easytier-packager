@@ -322,6 +322,47 @@ class BuildTests(unittest.TestCase):
                 finally:
                     path.write_bytes(original)
 
+    def test_verify_rejects_bundled_license_that_disagrees_with_provenance(self):
+        out = self.build()
+        sums = out / "SHA256SUMS"
+        original_sums = sums.read_text().splitlines()
+
+        def replace_member(raw, name, replace):
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+                for member, (info, data) in self.read_tar(raw).items():
+                    if member == name:
+                        data = replace(data)
+                        info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data) if data is not None else None)
+            return buffer.getvalue()
+
+        def previous_revision(data):
+            return b"Previous revision\n" + data
+
+        for package in sorted(IPK_NAMES | {UNIFI_NAME}):
+            path = out / package
+            original = path.read_bytes()
+            for license_name in ("EasyTier-LICENSE", "GPL-3.0", "NOTICE", "PACKAGER-LICENSE"):
+                with self.subTest(package=package, license=license_name):
+                    if package == UNIFI_NAME:
+                        changed = replace_member(original, f"licenses/{license_name}", previous_revision)
+                    else:
+                        changed = replace_member(original, "./data.tar.gz", lambda data: replace_member(
+                            data, f"./opt/share/licenses/easytier/{license_name}", previous_revision))
+                    path.write_bytes(changed)
+                    sums.write_text("\n".join(
+                        f"{sha256(changed)}  {package}" if line.split("  ", 1)[1] == package else line
+                        for line in original_sums
+                    ) + "\n")
+                    try:
+                        with self.assertRaisesRegex(buildmod.VerificationError,
+                                                    f"license digest mismatch: .*{license_name}"):
+                            buildmod.verify(out, TAG)
+                    finally:
+                        path.write_bytes(original)
+                        sums.write_text("\n".join(original_sums) + "\n")
+
     def test_build_is_deterministic(self):
         first = self.build(dist=self.tmp / "dist1")
         second = self.build(dist=self.tmp / "dist2")

@@ -38,6 +38,12 @@ ELF_NAMES = {(1, 1, 8): "ELF32 little-endian MIPS", (1, 2, 8): "ELF32 big-endian
 
 PACKAGE_NAME = "easytier"
 UNIFI_PACKAGE_NAME = "easytier-unifi"
+_LICENSE_INPUTS = {
+    "EasyTier-LICENSE": "licenses/EasyTier-LICENSE",
+    "GPL-3.0": "licenses/GPL-3.0",
+    "NOTICE": "licenses/NOTICE",
+    "PACKAGER-LICENSE": "LICENSE",
+}
 
 
 class BuildError(Exception):
@@ -405,24 +411,13 @@ def _build_into(stage: Path, tag: str, root: Path, upstream_dir: Path) -> None:
         upstream_commit = _gh_upstream_commit(upstream_tag)
 
     config_path = root / "config.toml.example"
-    license_path = root / "licenses" / "EasyTier-LICENSE"
-    gpl_path = root / "licenses" / "GPL-3.0"
-    notice_path = root / "licenses" / "NOTICE"
-    packager_license_path = root / "LICENSE"
-    for path in (config_path, license_path, gpl_path, notice_path, packager_license_path):
+    license_paths = {name: root / path for name, path in _LICENSE_INPUTS.items()}
+    for path in (config_path, *license_paths.values()):
         if not path.is_file():
             raise BuildError(f"missing required repository input: {path}")
     config_bytes = config_path.read_bytes()
-    license_bytes = license_path.read_bytes()
-    gpl_bytes = gpl_path.read_bytes()
-    notice_bytes = notice_path.read_bytes()
-    packager_license_bytes = packager_license_path.read_bytes()
-    license_digests = {
-        "EasyTier-LICENSE": _sha256(license_bytes),
-        "GPL-3.0": _sha256(gpl_bytes),
-        "NOTICE": _sha256(notice_bytes),
-        "PACKAGER-LICENSE": _sha256(packager_license_bytes),
-    }
+    licenses = {name: path.read_bytes() for name, path in license_paths.items()}
+    license_digests = {name: _sha256(data) for name, data in licenses.items()}
     provenance_bytes = _provenance(
         tag, version, upstream_tag, upstream_commit, asset_digests, license_digests,
     ).encode()
@@ -443,10 +438,7 @@ def _build_into(stage: Path, tag: str, root: Path, upstream_dir: Path) -> None:
 
     def common_license_files():
         return {
-            "EasyTier-LICENSE": ("file", license_bytes, 0o644),
-            "GPL-3.0": ("file", gpl_bytes, 0o644),
-            "NOTICE": ("file", notice_bytes, 0o644),
-            "PACKAGER-LICENSE": ("file", packager_license_bytes, 0o644),
+            **{name: ("file", data, 0o644) for name, data in licenses.items()},
             "provenance.txt": ("file", provenance_bytes, 0o644),
         }
 
@@ -556,6 +548,18 @@ def _require_file(members: dict[str, tuple[bytes | None, int, bool, str]], name:
     return entry[0]
 
 
+def _verify_bundled_licenses(members: dict[str, tuple[bytes | None, int, bool, str]],
+                             prefix: str, label: str, provenance: bytes,
+                             values: dict[str, str]) -> None:
+    if _require_file(members, f"{prefix}/provenance.txt", label) != provenance:
+        raise VerificationError(f"{label}: embedded provenance mismatch")
+    for name in _LICENSE_INPUTS:
+        path = f"{prefix}/{name}"
+        data = _require_file(members, path, label)
+        if f"sha256:{_sha256(data)}" != values[f"license.{name}"]:
+            raise VerificationError(f"{label}: license digest mismatch: {path}")
+
+
 def verify(directory: Path, tag: str) -> None:
     try:
         upstream_tag, version = parse_tag(tag)
@@ -601,12 +605,9 @@ def verify(directory: Path, tag: str) -> None:
         raise VerificationError("provenance missing upstream_commit")
     if values.get("upstream_source") != f"https://github.com/{UPSTREAM_REPO}/tree/{commit}":
         raise VerificationError("provenance upstream_source mismatch")
-    for upstream_arch in UPSTREAM_ARCHES:
-        key = f"asset.easytier-linux-{upstream_arch}-{upstream_tag}.zip"
-        if not re.fullmatch(r"sha256:[0-9a-f]{64}", values.get(key, "")):
-            raise VerificationError(f"provenance missing digest for {key}")
-    for key in ("asset.SHA256SUMS", "license.EasyTier-LICENSE", "license.GPL-3.0",
-                "license.NOTICE", "license.PACKAGER-LICENSE"):
+    for key in ("asset.SHA256SUMS",
+                *(f"asset.easytier-linux-{arch}-{upstream_tag}.zip" for arch in UPSTREAM_ARCHES),
+                *(f"license.{name}" for name in _LICENSE_INPUTS)):
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", values.get(key, "")):
             raise VerificationError(f"provenance missing digest for {key}")
     provenance_bytes = provenance.encode()
@@ -642,19 +643,13 @@ def verify(directory: Path, tag: str) -> None:
             "./opt/bin/easytier-core", "./opt/bin/easytier-cli",
             "./opt/etc/easytier/config.toml.example",
             "./opt/etc/init.d/S99easytier", "./opt/share/easytier/service.sh",
-            "./opt/share/licenses/easytier/EasyTier-LICENSE",
-            "./opt/share/licenses/easytier/GPL-3.0",
-            "./opt/share/licenses/easytier/NOTICE",
-            "./opt/share/licenses/easytier/PACKAGER-LICENSE",
-            "./opt/share/licenses/easytier/provenance.txt",
         ):
             _require_file(data_members, required, name)
         core = _require_file(data_members, "./opt/bin/easytier-core", name)
         cli = _require_file(data_members, "./opt/bin/easytier-cli", name)
         _check_elf_arch(core, upstream_arch, f"{name}:easytier-core", VerificationError)
         _check_elf_arch(cli, upstream_arch, f"{name}:easytier-cli", VerificationError)
-        if data_members["./opt/share/licenses/easytier/provenance.txt"][0] != provenance_bytes:
-            raise VerificationError(f"{name}: embedded provenance mismatch")
+        _verify_bundled_licenses(data_members, "./opt/share/licenses/easytier", name, provenance_bytes, values)
         for path in ("./opt/bin/easytier-core", "./opt/bin/easytier-cli", "./opt/etc/init.d/S99easytier"):
             if not data_members[path][1] & 0o100:
                 raise VerificationError(f"{name}: not executable: {path}")
@@ -667,16 +662,13 @@ def verify(directory: Path, tag: str) -> None:
     for required in (
         "install.sh", "easytier.service", "config.toml.example",
         "bin/easytier-core", "bin/easytier-cli",
-        "licenses/EasyTier-LICENSE", "licenses/GPL-3.0", "licenses/NOTICE",
-        "licenses/PACKAGER-LICENSE", "licenses/provenance.txt",
     ):
         _require_file(unifi, required, unifi_name)
     _check_elf_arch(_require_file(unifi, "bin/easytier-core", unifi_name), UNIFI_ARCH[0], f"{unifi_name}:easytier-core", VerificationError)
     _check_elf_arch(_require_file(unifi, "bin/easytier-cli", unifi_name), UNIFI_ARCH[0], f"{unifi_name}:easytier-cli", VerificationError)
     if unifi["install.sh"][1] & 0o100 == 0:
         raise VerificationError(f"{unifi_name}: install.sh is not executable")
-    if unifi["licenses/provenance.txt"][0] != provenance_bytes:
-        raise VerificationError(f"{unifi_name}: embedded provenance mismatch")
+    _verify_bundled_licenses(unifi, "licenses", unifi_name, provenance_bytes, values)
 
 
 def main(argv: list[str] | None = None) -> int:
