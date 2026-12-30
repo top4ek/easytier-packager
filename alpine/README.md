@@ -18,13 +18,13 @@ This build writes only `easytier-<version>-r<revision>-x86_64.apk`, `provenance.
 
 ## Install offline and activate explicitly
 
-Transfer the APK and its manifest from a trusted copy of the build. Verify the checksum before allowing unsigned installation. Run these commands as root, from the output directory:
+No signing key is needed for manual installation. Transfer all three output files from a build you trust. A checksum detects corruption, but does not authenticate a download: never use `--allow-untrusted` for an APK from an unverified source. Run these commands as root, from the output directory:
 
 ```sh
-sha256sum -c SHA256SUMS
-apk add --network=no --allow-untrusted ./easytier-2.7.2-r1-x86_64.apk
-easytier-core --version
-easytier-cli --version
+sha256sum -c SHA256SUMS &&
+  apk add --network=no --allow-untrusted ./easytier-2.7.2-r1-x86_64.apk &&
+  easytier-core --version &&
+  easytier-cli --version
 ```
 
 The binaries are in `/usr/bin`, the OpenRC service is `/etc/init.d/easytier`, and the license files and embedded `provenance.txt` are in `/usr/share/licenses/easytier`.
