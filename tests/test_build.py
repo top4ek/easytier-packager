@@ -1,4 +1,5 @@
 from copy import copy
+import gzip
 import hashlib
 import io
 import os
@@ -526,6 +527,54 @@ class BuildTests(unittest.TestCase):
                     try:
                         with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
                             with self.assertRaisesRegex(buildmod.VerificationError, "invalid gzip tar archive") as error:
+                                publish(TAG)
+                        self.assertTrue(str(error.exception).startswith(f"{label}:"))
+                    finally:
+                        path.write_bytes(original)
+                        sums.write_text(original_sums)
+
+    def test_publisher_rejects_malformed_tar_endings_with_valid_checksums(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        sums = out / "SHA256SUMS"
+        original_sums = sums.read_text()
+        ipk_name = f"easytier_{VERSION}_mips-3.4.ipk"
+
+        def mutate(raw, ending):
+            payload = gzip.decompress(raw)
+            with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as archive:
+                archive.getmembers()
+                end = archive.offset
+            return gzip.compress(payload[:end] + ending, mtime=0)
+
+        zero_block = bytes(tarfile.BLOCKSIZE)
+        for package, layer, label in (
+            (ipk_name, None, ipk_name),
+            (ipk_name, "./control.tar.gz", f"{ipk_name}:control"),
+            (ipk_name, "./data.tar.gz", f"{ipk_name}:data"),
+            (UNIFI_NAME, None, UNIFI_NAME),
+        ):
+            path = out / package
+            original = path.read_bytes()
+            for ending, message in (
+                (b"", "invalid tar header"),
+                (zero_block, "missing second zero tar end block"),
+                (b"X" + zero_block[1:] + zero_block, "invalid tar header"),
+                (zero_block + b"X" + zero_block[1:], "missing second zero tar end block"),
+                (zero_block * 3 + b"X", "non-zero data after tar end blocks"),
+            ):
+                with self.subTest(package=package, layer=layer, message=message, size=len(ending)):
+                    if layer:
+                        changed = self.replace_tar_member(original, layer, lambda raw: mutate(raw, ending))
+                    else:
+                        changed = mutate(original, ending)
+                    path.write_bytes(changed)
+                    sums.write_text(original_sums.replace(
+                        f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
+                    try:
+                        with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                            with self.assertRaisesRegex(buildmod.VerificationError, message) as error:
                                 publish(TAG)
                         self.assertTrue(str(error.exception).startswith(f"{label}:"))
                     finally:
