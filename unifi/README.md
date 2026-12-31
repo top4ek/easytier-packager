@@ -23,7 +23,7 @@ Installation registers `easytier.service` without creating an active config, sta
 ```sh
 [ -d /data/easytier ] || install -d -m 0700 /data/easytier
 if [ ! -e /data/easytier/config.toml ] && [ ! -L /data/easytier/config.toml ]; then
-    install -m 0600 /usr/share/doc/easytier-unifi/config.toml.example /data/easytier/config.toml
+    install -m 0600 /usr/share/easytier-unifi/config.toml.example /data/easytier/config.toml
 fi
 vi /data/easytier/config.toml
 systemctl enable --now easytier

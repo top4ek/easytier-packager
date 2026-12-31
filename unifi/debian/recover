@@ -93,6 +93,14 @@ def validated_backup():
     return package
 
 
+def activate(policy):
+    if run('systemctl', 'start', MOUNT).returncode:
+        raise RecoveryError('cannot mount persistent boot policy; check /data and the policy mount unit')
+    if (policy / SERVICE).is_symlink() and run('systemctl', 'start', SERVICE).returncode:
+        raise RecoveryError('EasyTier did not start; check TUN and the private config before starting it manually')
+    READY.touch()
+
+
 def boot():
     secure_storage()
     secure(DATA, stat.S_IFDIR)
@@ -103,8 +111,15 @@ def boot():
     if READY.exists():
         return
 
-    # Take the same POSIX lock as apt and dpkg. Keep it through the status
-    # query, install and activation so another package transaction cannot race.
+    status = installed_status()
+    if status == 'installed':
+        activate(policy)
+        return
+    if status == 'removed':
+        return
+
+    # Only the reinstall path needs apt and dpkg's POSIX frontend lock.
+    # Recheck after acquisition so another package transaction cannot race.
     with open('/var/lib/dpkg/lock-frontend', 'ab') as lock:
         try:
             fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -125,11 +140,7 @@ def boot():
             if result.returncode or installed_status() != 'installed':
                 raise RecoveryError('offline dpkg installation failed; inspect dpkg status and the local backup')
 
-        if run('systemctl', 'start', MOUNT).returncode:
-            raise RecoveryError('cannot mount persistent boot policy; check /data and the policy mount unit')
-        if (policy / SERVICE).is_symlink() and run('systemctl', 'start', SERVICE).returncode:
-            raise RecoveryError('EasyTier did not start; check TUN and the private config before starting it manually')
-        READY.touch()
+        activate(policy)
 
 
 if __name__ == '__main__':

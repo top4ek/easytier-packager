@@ -38,7 +38,7 @@ safe_storage() {
 
 prune() {
     for old in "$cache"/generation.*; do
-        [ "$old" = "${stage:-}" ] || rm -rf -- "$old"
+        [ "$old" = "${stage:-}" ] || rm -rf -- "$old" || return 1
     done
 }
 
@@ -89,10 +89,22 @@ case "$1" in
         (cd "$stage" && sha256sum package.deb > SHA256SUMS && sha256sum --check --status SHA256SUMS)
         sync -f "$stage"
         # The link is moved on the same filesystem; readers see one complete generation.
+        if [ -L "$cache/current" ]; then
+            ln -s -- "$(readlink -- "$cache/current")" "$stage/previous"
+        fi
         ln -s -- "${stage##*/}" "$stage/current"
         mv -Tf -- "$stage/current" "$cache/current"
-        sync -f "$cache"
-        prune
+        if ! sync -f "$cache"; then
+            if [ -L "$stage/previous" ]; then
+                mv -Tf -- "$stage/previous" "$cache/current"
+            else
+                rm -f -- "$cache/current"
+            fi
+            sync -f "$cache" || :
+            fail 'could not commit new recovery generation'
+        fi
+        # A committed backup remains valid even when old generations cannot be cleaned yet.
+        rm -f -- "$stage/previous" && prune || printf 'easytier: could not clean obsolete recovery files\n' >&2
         ;;
     remove)
         safe_storage || fail 'mount root-controlled /data before removing the package'

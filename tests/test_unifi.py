@@ -60,6 +60,7 @@ case "$1" in
         ;;
     stop)
         if [ "${3:-}" = "$policy" ]; then
+            [ "$fail" != mount-stop ] || exit 1
             if [ -e /run/policy-mounted ]; then
                 umount -cn "$wants"
                 rm -f /run/policy-mounted
@@ -107,6 +108,7 @@ class DebianLifecycle(unittest.TestCase):
         for version in ("1.0-1", "1.0-2"):
             payload = build._unifi_sources(build.ROOT, build.BuildError)
             payload["usr/bin/easytier-core"] = CORE.replace(b"VERSION", version.encode())
+            payload[f"{build.UNIFI_DOC}/config.toml.example"] = (build.ROOT / "config.toml.example").read_bytes()
             build._make_unifi(cls.work / f"renamed-{version}.deb", version, payload)
         cls.programs = {}
         utilities = ("rm", "mkdir", "stat", "mktemp", "install", "dpkg-query", "dpkg-split", "chmod", "find",
@@ -158,9 +160,14 @@ class DebianLifecycle(unittest.TestCase):
         real_sync.parent.mkdir()
         sync.rename(real_sync)
         sync.write_text("""#!/bin/sh
-if [ -e /run/fail-cache ] && [ -f "${2:-}/package.deb" ]; then
-    printf 'fixture: recovery filesystem write failed\\n' >&2
-    exit 1
+if [ -f /run/fail-cache ]; then
+    read -r fault < /run/fail-cache
+    case "$fault:${2:-}" in
+        staging:*/generation.*|commit:*/recovery)
+            printf 'fixture: recovery filesystem write failed\\n' >&2
+            exit 1
+            ;;
+    esac
 fi
 exec /usr/bin/fixture/sync "$@"
 """)
@@ -216,7 +223,7 @@ exec /usr/bin/fixture/sync "$@"
         shutil.copyfile(self.work / "renamed-1.0-1.deb", source)
         parts = ("--ctrl-tarfile", "--fsys-tarfile")
         original = [subprocess.check_output(["dpkg-deb", part, source]) for part in parts]
-        self.dpkg("-i", source)
+        self.dpkg("--path-exclude=/usr/share/doc/*", "-i", source)
         source.unlink()
 
         cache = self.data / "recovery"
@@ -235,11 +242,13 @@ exec /usr/bin/fixture/sync "$@"
         self.install()
         old = self.backup.resolve()
         fault = self.run_dir / "fail-cache"
-        fault.touch()
-        self.assertIn("recovery filesystem write failed", self.install("1.0-2", ok=False))
-        self.assertEqual(self.backup.resolve(), old)
-        self.assert_backup_version("1.0-1")
-        self.assertEqual(list(self.backup.parent.glob("generation.*")), [old])
+        for phase in ("staging", "commit"):
+            with self.subTest(phase=phase):
+                fault.write_text(f"{phase}\n")
+                self.assertIn("recovery filesystem write failed", self.install("1.0-2", ok=False))
+                self.assertEqual(self.backup.resolve(), old)
+                self.assert_backup_version("1.0-1")
+                self.assertEqual(list(self.backup.parent.glob("generation.*")), [old])
         fault.unlink()
         self.dpkg("--configure", PACKAGE)
         self.assert_backup_version("1.0-2")
@@ -339,6 +348,15 @@ exec /usr/bin/fixture/sync "$@"
         self.assertTrue(self.unit.is_file())
         self.assertFalse(self.policy.is_symlink())
         self.assertFalse(self.active.exists())
+
+    def test_installed_enabled_service_starts_even_while_dpkg_is_busy(self):
+        self.install()
+        self.seed_config()
+        self.enable()
+        with (self.pkgdb / "lock-frontend").open("ab") as lock:
+            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.run_boot_trigger(), "")
+        self.assertTrue(self.active.exists())
 
     def test_boot_rejects_missing_corrupt_wrong_version_and_wrong_architecture(self):
         self.install()
@@ -500,6 +518,16 @@ exec /usr/bin/fixture/sync "$@"
         self.assertFalse(self.active.exists())
         self.chroot("/usr/bin/systemctl", "start", UNIT)
         self.assertEqual((self.run_dir / "starts").read_text().splitlines(), ["1.0-1", "1.0-2"])
+
+    def test_failed_mount_stop_does_not_disarm_removal(self):
+        self.install()
+        self.enable()
+        (self.run_dir / "fail").write_text("mount-stop\n")
+        self.dpkg("--remove", PACKAGE, ok=False)
+        self.assertTrue(self.unit.is_file())
+        self.assertTrue(self.trigger.is_symlink())
+        self.assertTrue(self.policy.is_symlink())
+        self.assert_backup_version("1.0-1")
 
     def test_remove_blocks_boot_and_purge_only_removes_config(self):
         self.install()

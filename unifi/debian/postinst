@@ -9,11 +9,6 @@ case "$1" in
         if [ -d /run/systemd/system ]; then
             systemctl daemon-reload
             systemctl start etc-systemd-system-easytierboot.target.wants.mount
-            legacy=/etc/systemd/system/multi-user.target.wants/easytier.service
-            if [ -L "$legacy" ]; then
-                systemctl enable easytier.service
-                rm -f -- "$legacy"
-            fi
             if [ -n "${2:-}" ]; then
                 state=$(systemctl show --property=ActiveState --value easytier.service)
                 case "$state" in
