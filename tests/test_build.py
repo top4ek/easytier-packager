@@ -34,8 +34,9 @@ TARGETS = {
 
 IPK_NAMES = {f"easytier_{VERSION}_{arch}.ipk" for arch in TARGETS}
 UNIFI_NAME = f"easytier-unifi_{VERSION}_arm64.deb"
-UNIFI_DOC = "./usr/share/doc/easytier-unifi"
-UNIFI_UNIT = "./lib/systemd/system/easytier.service"
+UNIFI_DOC = "./usr/share/easytier-unifi"
+UNIFI_UNIT = "./usr/lib/systemd/system/easytier.service"
+UNIFI_CHECK = "./usr/lib/easytier-unifi/check-config"
 RELEASE_FILES = IPK_NAMES | {UNIFI_NAME, "SHA256SUMS", "provenance.txt"}
 
 
@@ -80,6 +81,12 @@ class BuildTests(unittest.TestCase):
             "entware/data/opt/share/easytier/service.sh",
             "entware/control/postinst", "entware/control/prerm",
             "unifi/debian/easytier.service",
+            "unifi/debian/check-config",
+            "unifi/debian/recovery-cache",
+            "unifi/debian/easytierboot.target",
+            "unifi/debian/etc-systemd-system-easytierboot.target.wants.mount",
+            "unifi/debian/easytier-unifi-recover.service", "unifi/debian/recover",
+            "unifi/debian/postinst", "unifi/debian/prerm", "unifi/debian/postrm",
         ):
             target = self.root / path
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -241,6 +248,13 @@ class BuildTests(unittest.TestCase):
         data_tar = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", package])
         expected = {
             UNIFI_UNIT: (self.root / "unifi/debian/easytier.service").read_bytes(),
+            UNIFI_CHECK: (self.root / "unifi/debian/check-config").read_bytes(),
+            "./usr/lib/easytier-unifi/recovery-cache": (self.root / "unifi/debian/recovery-cache").read_bytes(),
+            **{f"./usr/lib/systemd/system/{unit}": (self.root / "unifi/debian" / unit).read_bytes()
+               for unit in ("easytierboot.target", "etc-systemd-system-easytierboot.target.wants.mount")},
+            "./etc/systemd/system/easytier-unifi-recover.service": (
+                self.root / "unifi/debian/easytier-unifi-recover.service").read_bytes(),
+            "./etc/easytier-unifi/recover": (self.root / "unifi/debian/recover").read_bytes(),
             "./usr/bin/easytier-core": self.binaries["aarch64"]["core"],
             "./usr/bin/easytier-cli": self.binaries["aarch64"]["cli"],
             f"{UNIFI_DOC}/config.toml.example": self.example,
@@ -254,28 +268,42 @@ class BuildTests(unittest.TestCase):
             files = {}
             for entry in archive:
                 self.assertEqual((entry.uid, entry.gid), (0, 0), entry.name)
-                mode = 0o755 if entry.isdir() or entry.name.startswith("./usr/bin/") else 0o644
+                executable = (entry.isdir() or entry.name.startswith("./usr/bin/") or
+                              entry.name in (UNIFI_CHECK, "./usr/lib/easytier-unifi/recovery-cache"))
+                mode = 0o755 if executable else 0o644
                 self.assertEqual(entry.mode, mode, entry.name)
                 if not entry.isdir():
                     self.assertTrue(entry.isfile(), entry.name)
                     files[entry.name] = archive.extractfile(entry).read()
+            manifest = files.pop("./usr/lib/easytier-unifi/recovery-files")
+            recovery_control = files.pop("./usr/lib/easytier-unifi/recovery-control")
             self.assertEqual(files, expected)
         control = self.tmp / "control"
         subprocess.run(["dpkg-deb", "-e", package, control], check=True)
-        self.assertEqual({p.name for p in control.iterdir()}, {"control"})
+        self.assertEqual({p.name for p in control.iterdir()}, {"control", "postinst", "prerm", "postrm"})
+        self.assertEqual(recovery_control, (control / "control").read_bytes())
+        self.assertIn(f"0755  {sha256(expected['./usr/bin/easytier-core'])}  usr/bin/easytier-core\n".encode(), manifest)
+        for name in ("postinst", "prerm", "postrm"):
+            self.assertEqual(stat.S_IMODE((control / name).stat().st_mode), 0o755, name)
         fields = dict(line.split(": ", 1) for line in (control / "control").read_text().splitlines())
         self.assertEqual(fields["Package"], "easytier-unifi")
         self.assertEqual(fields["Version"], VERSION)
         self.assertEqual(fields["Architecture"], "arm64")
-        self.assertEqual(fields["Depends"], "systemd")
+        self.assertEqual(fields["Depends"], "systemd, python3:any")
         self.assertRegex(fields["Maintainer"], r".+ <[^ >]+@[^ >]+>")
         self.assertTrue(fields["Description"])
 
-    def test_missing_debian_unit_cannot_publish(self):
-        (self.root / "unifi/debian/easytier.service").unlink()
-        with self.assertRaisesRegex(buildmod.BuildError, "missing regular service unit"):
-            self.build()
-        self.assertFalse(self.dist.exists())
+    def test_missing_debian_lifecycle_file_blocks_build(self):
+        for name in ("easytier.service", "check-config", "postinst", "prerm", "postrm"):
+            with self.subTest(name=name):
+                path = self.root / "unifi/debian" / name
+                path.unlink()
+                try:
+                    with self.assertRaisesRegex(buildmod.BuildError, f"missing regular UniFi lifecycle file: .*{name}"):
+                        self.build()
+                    self.assertFalse(self.dist.exists())
+                finally:
+                    shutil.copy2(REPO / "unifi/debian" / name, path)
 
     def test_rejects_elf_target_mismatch(self):
         self.write_upstream(override={"mipsel": {"core": make_elf(64, 1, 183, b"wrong")}})
@@ -380,8 +408,57 @@ class BuildTests(unittest.TestCase):
         sums = out / "SHA256SUMS"
         sums.write_text(sums.read_text().replace(sha256(package.read_bytes()), sha256(archive)))
         package.write_bytes(archive)
-        with self.assertRaisesRegex(buildmod.VerificationError, "dpkg-deb --ctrl-tarfile"):
+        with self.assertRaisesRegex(buildmod.VerificationError, "not a Debian ar archive"):
             buildmod.verify(out, TAG)
+
+    def test_publisher_rejects_extra_duplicate_and_partial_deb_members(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        package = out / UNIFI_NAME
+        sums = out / "SHA256SUMS"
+        original, manifest = package.read_bytes(), sums.read_text()
+        extra = self.tmp / "_ignored"
+        extra.write_bytes(b"unverified ar member\n")
+        for case in ("extra", "duplicate", "partial"):
+            with self.subTest(case=case):
+                package.write_bytes(original)
+                if case == "duplicate":
+                    extra = self.tmp / "data.tar.gz"
+                    extra.write_bytes(subprocess.check_output(["ar", "p", package, extra.name]))
+                if case == "partial":
+                    package.write_bytes(original + b"partial ar header")
+                else:
+                    subprocess.run(["ar", "q", package, extra], check=True)
+                sums.write_text(manifest.replace(sha256(original), sha256(package.read_bytes())))
+                with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
+                    with self.assertRaisesRegex(buildmod.VerificationError, "unexpected DEB archive data"):
+                        publish(TAG)
+
+    def test_publisher_accepts_verified_deb_release_set(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        assets = [dict(name=p.name, digest="sha256:" + sha256(p.read_bytes()), state="uploaded")
+                  for p in out.iterdir()]
+        draft = dict(tag_name=TAG, draft=True, name=TAG, id=17, prerelease=False)
+        previous = dict(tag_name="v2.7.2-1", draft=False, prerelease=False)
+        real_run = subprocess.run
+        requests = []
+
+        def capture_gh(args, **kwargs):
+            if args[0] != "gh":
+                return real_run(args, **kwargs)
+            requests.append(args)
+            return subprocess.CompletedProcess(args, 0)
+
+        with (patch.dict(os.environ, GITHUB_SHA=COMMIT),
+              patch("publish.releases", return_value=[previous, draft]),
+              patch("publish._draft_assets", return_value=assets),
+              patch("publish.subprocess.run", side_effect=capture_gh)):
+            publish(TAG)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0][:6], ["gh", "api", "--silent", "-X", "PATCH", "repos/{owner}/{repo}/releases/17"])
 
     def test_verify_rejects_duplicate_tar_members_even_with_valid_checksums(self):
         out = self.build()
@@ -457,7 +534,7 @@ class BuildTests(unittest.TestCase):
             (ipk_name, "./control.tar.gz", "./notes.txt", False),
             (ipk_name, "./data.tar.gz", "./opt/share/easytier/notes.txt", False),
             (ipk_name, "./data.tar.gz", "./opt/share/easytier-extra", True),
-            (UNIFI_NAME, "control.tar.gz", "./postinst", False),
+            (UNIFI_NAME, "control.tar.gz", "./preinst", False),
             (UNIFI_NAME, "data.tar.gz", "./extras", True),
             (UNIFI_NAME, "data.tar.gz", "./data/easytier/config.toml", False),
         ):
@@ -498,6 +575,7 @@ class BuildTests(unittest.TestCase):
             (ipk_name, "./data.tar.gz", "./opt/share/easytier/service.sh", 0o775, "0755"),
             (ipk_name, "./data.tar.gz", "./opt/etc/easytier/config.toml.example", 0o600, "0644"),
             (UNIFI_NAME, "control.tar.gz", "./control", 0o4777, "0644"),
+            (UNIFI_NAME, "control.tar.gz", "./postinst", 0o644, "0755"),
             (UNIFI_NAME, "data.tar.gz", "./usr/bin/easytier-core", 0o644, "0755"),
             (UNIFI_NAME, "data.tar.gz", "./usr/bin/easytier-cli", 0o644, "0755"),
             (UNIFI_NAME, "data.tar.gz", UNIFI_DOC, 0o644, "0755"),
@@ -943,6 +1021,8 @@ class BuildTests(unittest.TestCase):
             (ipk_name, "./data.tar.gz", "./opt/etc/init.d/S99easytier"),
             (ipk_name, "./data.tar.gz", "./opt/share/easytier/service.sh"),
             (UNIFI_NAME, "data.tar.gz", UNIFI_UNIT),
+            (UNIFI_NAME, "data.tar.gz", UNIFI_CHECK),
+            *((UNIFI_NAME, "control.tar.gz", f"./{name}") for name in ("postinst", "prerm", "postrm")),
         ):
             with self.subTest(package=package, member=member):
                 path = out / package

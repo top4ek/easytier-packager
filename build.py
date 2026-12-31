@@ -42,9 +42,28 @@ ELF_NAMES = {(1, 1, 8): "ELF32 little-endian MIPS", (1, 2, 8): "ELF32 big-endian
 PACKAGE_NAME = "easytier"
 UNIFI_PACKAGE_NAME = "easytier-unifi"
 UNIFI_DEB_ARCH = "arm64"
-UNIFI_DOC = f"usr/share/doc/{UNIFI_PACKAGE_NAME}"
-UNIFI_UNIT = "lib/systemd/system/easytier.service"
+UNIFI_DOC = f"usr/share/{UNIFI_PACKAGE_NAME}"
+UNIFI_UNIT = "usr/lib/systemd/system/easytier.service"
+_UNIFI_BOOT_TARGET = "easytierboot.target"
+_UNIFI_POLICY_MOUNT = "etc-systemd-system-easytierboot.target.wants.mount"
+_UNIFI_TRIGGER = "etc/systemd/system/easytier-unifi-recover.service"
+_UNIFI_RESTORE = "etc/easytier-unifi/recover"
 UNIFI_BINARIES = ("usr/bin/easytier-core", "usr/bin/easytier-cli")
+_UNIFI_CHECK = "usr/lib/easytier-unifi/check-config"
+_UNIFI_CACHE = "usr/lib/easytier-unifi/recovery-cache"
+_UNIFI_RECOVERY_CONTROL = "usr/lib/easytier-unifi/recovery-control"
+_UNIFI_RECOVERY_FILES = "usr/lib/easytier-unifi/recovery-files"
+_UNIFI_SCRIPTS = ("postinst", "prerm", "postrm")
+_UNIFI_SOURCES = {
+    UNIFI_UNIT: "easytier.service",
+    **{f"usr/lib/systemd/system/{unit}": unit for unit in (_UNIFI_BOOT_TARGET, _UNIFI_POLICY_MOUNT)},
+    _UNIFI_TRIGGER: "easytier-unifi-recover.service",
+    _UNIFI_RESTORE: "recover",
+    _UNIFI_CHECK: "check-config",
+    _UNIFI_CACHE: "recovery-cache",
+    **{f"DEBIAN/{name}": name for name in _UNIFI_SCRIPTS},
+}
+_UNIFI_CONTROL_MODES = {"control": 0o644, **dict.fromkeys(_UNIFI_SCRIPTS, 0o755)}
 _LICENSE_INPUTS = {
     "EasyTier-LICENSE": "licenses/EasyTier-LICENSE",
     "GPL-3.0": "licenses/GPL-3.0",
@@ -54,6 +73,13 @@ _LICENSE_INPUTS = {
 UNIFI_FILE_MODES = {
     **dict.fromkeys(UNIFI_BINARIES, 0o755),
     UNIFI_UNIT: 0o644,
+    **{f"usr/lib/systemd/system/{unit}": 0o644 for unit in (_UNIFI_BOOT_TARGET, _UNIFI_POLICY_MOUNT)},
+    _UNIFI_TRIGGER: 0o644,
+    _UNIFI_RESTORE: 0o644,
+    _UNIFI_CHECK: 0o755,
+    _UNIFI_CACHE: 0o755,
+    _UNIFI_RECOVERY_CONTROL: 0o644,
+    _UNIFI_RECOVERY_FILES: 0o644,
     **{f"{UNIFI_DOC}/{name}": 0o644 for name in (*_LICENSE_INPUTS, "config.toml.example", "provenance.txt")},
 }
 
@@ -466,25 +492,64 @@ def _unifi_control(version: str) -> bytes:
         "Section: net\n"
         "Priority: optional\n"
         "Maintainer: easytier-packager <top4ek@users.noreply.github.com>\n"
-        "Depends: systemd\n"
+        "Depends: systemd, python3:any\n"
         "Description: EasyTier mesh VPN core and CLI for UniFi OS\n"
+    ).encode()
+
+
+def _unifi_recovery_manifest(files: dict[str, bytes]) -> bytes:
+    modes = {**UNIFI_FILE_MODES, **{f"DEBIAN/{name}": mode for name, mode in _UNIFI_CONTROL_MODES.items()}}
+    return "".join(
+        f"{modes[name]:04o}  {_sha256(data)}  {name}\n"
+        for name, data in sorted(files.items()) if name != _UNIFI_RECOVERY_FILES
     ).encode()
 
 
 def _make_unifi(output: Path, version: str, files: dict[str, bytes]) -> None:
     with tempfile.TemporaryDirectory(prefix="unifi-deb-") as work:
         tree = Path(work)
-        for name, data in {"DEBIAN/control": _unifi_control(version), **files}.items():
+        control = _unifi_control(version)
+        files = {"DEBIAN/control": control, **files, _UNIFI_RECOVERY_CONTROL: control}
+        files[_UNIFI_RECOVERY_FILES] = _unifi_recovery_manifest(files)
+        for name, data in files.items():
             path = tree / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-            path.chmod(UNIFI_FILE_MODES.get(name, 0o644))
+            mode = (_UNIFI_CONTROL_MODES[path.name] if path.parent == tree / "DEBIAN"
+                    else UNIFI_FILE_MODES[name])
+            path.chmod(mode)
         # mkdir respects the caller's umask; package directory modes must not.
         for directory, _, _ in os.walk(tree):
             os.chmod(directory, 0o755)
         env = dict(os.environ, SOURCE_DATE_EPOCH="0", DPKG_DEB_THREADS_MAX="1")
         _dpkg_deb("--build", "--root-owner-group", "--uniform-compression",
                   "-Zgzip", "-z6", tree, output, env=env)
+
+
+def _verify_deb_envelope(package: Path) -> None:
+    # dpkg-deb decodes the tar members but can ignore trailing ar members.
+    # Reject anything outside the exact three-member envelope we produce.
+    with package.open("rb") as stream:
+        end = os.fstat(stream.fileno()).st_size
+        if stream.read(8) != b"!<arch>\n":
+            raise VerificationError(f"{package.name}: not a Debian ar archive")
+        for expected in (b"debian-binary", b"control.tar.gz", b"data.tar.gz"):
+            header = stream.read(60)
+            name, length = header[:16].rstrip(b" ").removesuffix(b"/"), header[48:58].rstrip(b" ")
+            if len(header) != 60 or header[58:] != b"`\n" or name != expected or not length.isdigit():
+                raise VerificationError(f"{package.name}: invalid DEB member {expected.decode()}")
+            size = int(length)
+            if size == 0 or stream.tell() + size + size % 2 > end:
+                raise VerificationError(f"{package.name}: invalid length for DEB member {expected.decode()}")
+            if expected == b"debian-binary":
+                if size != 4 or stream.read(4) != b"2.0\n":
+                    raise VerificationError(f"{package.name}: bad debian-binary")
+            else:
+                stream.seek(size, os.SEEK_CUR)
+            if size % 2 and stream.read(1) != b"\n":
+                raise VerificationError(f"{package.name}: invalid DEB member padding")
+        if stream.tell() != end:
+            raise VerificationError(f"{package.name}: unexpected DEB archive data")
 
 
 def _deb_files(package: Path, option: str, expected: dict[str, int]) -> dict[str, bytes]:
@@ -555,9 +620,7 @@ def _build_into(stage: Path, tag: str, root: Path, upstream_dir: Path) -> None:
         if mandatory not in control_scripts:
             raise BuildError(f"missing entware/control/{mandatory}")
 
-    unit = root / "unifi" / "debian" / "easytier.service"
-    if not unit.is_file() or unit.is_symlink():
-        raise BuildError(f"missing regular service unit: {unit}")
+    lifecycle = _unifi_sources(root, BuildError)
 
     docs = {**licenses, "provenance.txt": provenance_bytes}
 
@@ -577,7 +640,7 @@ def _build_into(stage: Path, tag: str, root: Path, upstream_dir: Path) -> None:
         checksums[ipk_name] = _sha256(data)
 
     files = {path: binaries[(UNIFI_ARCH[0], PurePosixPath(path).name)] for path in UNIFI_BINARIES}
-    files[UNIFI_UNIT] = unit.read_bytes()
+    files.update(lifecycle)
     files[f"{UNIFI_DOC}/config.toml.example"] = config_bytes
     files.update({f"{UNIFI_DOC}/{name}": data for name, data in docs.items()})
     unifi = stage / unifi_name
@@ -695,6 +758,19 @@ def _read_source_files(root: Path, paths: tuple[str, ...]) -> dict[str, bytes]:
         raise VerificationError(f"cannot read package source: {exc}") from exc
 
 
+def _unifi_sources(root: Path, error: type[Exception]) -> dict[str, bytes]:
+    sources = {}
+    for package_path, name in _UNIFI_SOURCES.items():
+        path = root / "unifi/debian" / name
+        if not path.is_file() or path.is_symlink():
+            raise error(f"missing regular UniFi lifecycle file: {path}")
+        try:
+            sources[package_path] = path.read_bytes()
+        except OSError as exc:
+            raise error(f"cannot read UniFi lifecycle file: {exc}") from exc
+    return sources
+
+
 def _verify_source_files(members: dict[str, tuple[bytes | None, int, bool, str]],
                          sources: dict[str, bytes], label: str) -> None:
     for path, expected in sources.items():
@@ -796,7 +872,6 @@ def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
     entware_sources = _read_source_files(root / "entware/data", (
         "./opt/etc/init.d/S99easytier", "./opt/share/easytier/service.sh",
     ))
-    unit_source = _read_source_files(root, ("unifi/debian/easytier.service",))
 
     config_example = _read_source_files(root, ("config.toml.example",))["config.toml.example"]
     try:
@@ -851,12 +926,15 @@ def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
         _verify_bundled_licenses(data_members, license_prefix, name, provenance_bytes, values)
 
     package = directory / unifi_name
-    control = _deb_files(package, "--ctrl-tarfile", {"control": 0o644})["control"]
-    if control != _unifi_control(version):
+    _verify_deb_envelope(package)
+    control = _deb_files(package, "--ctrl-tarfile", _UNIFI_CONTROL_MODES)
+    if control["control"] != _unifi_control(version):
         raise VerificationError(f"{unifi_name}: control metadata does not match the generated package metadata")
     unifi = _deb_files(package, "--fsys-tarfile", UNIFI_FILE_MODES)
-    if unifi[UNIFI_UNIT] != unit_source["unifi/debian/easytier.service"]:
-        raise VerificationError(f"{unifi_name}: {UNIFI_UNIT} differs from source")
+    for path, source in _unifi_sources(root, VerificationError).items():
+        actual = control[path.removeprefix("DEBIAN/")] if path.startswith("DEBIAN/") else unifi[path]
+        if actual != source:
+            raise VerificationError(f"{unifi_name}: {path} differs from source")
     if unifi[f"{UNIFI_DOC}/config.toml.example"] != config_example:
         raise VerificationError(f"{unifi_name}: config.toml.example differs from source")
     for path in UNIFI_BINARIES:
@@ -870,6 +948,12 @@ def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
         path = f"{UNIFI_DOC}/{name}"
         if f"sha256:{_sha256(unifi[path])}" != values[f"license.{name}"]:
             raise VerificationError(f"{unifi_name}: license digest mismatch: {path}")
+    if unifi[_UNIFI_RECOVERY_CONTROL] != control["control"]:
+        raise VerificationError(f"{unifi_name}: recovery control metadata mismatch")
+    if unifi[_UNIFI_RECOVERY_FILES] != _unifi_recovery_manifest({
+        **unifi, **{f"DEBIAN/{name}": data for name, data in control.items()},
+    }):
+        raise VerificationError(f"{unifi_name}: recovery file manifest mismatch")
 
 
 def main(argv: list[str] | None = None) -> int:

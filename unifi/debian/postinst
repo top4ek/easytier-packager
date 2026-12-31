@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+case "$1" in
+    configure)
+        [ -z "${DPKG_ROOT:-}" ] || exit 0
+        /usr/lib/easytier-unifi/recovery-cache prepare
+        # An offline install still prepares recovery, without contacting systemd.
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload
+            systemctl start etc-systemd-system-easytierboot.target.wants.mount
+            if [ -n "${2:-}" ]; then
+                state=$(systemctl show --property=ActiveState --value easytier.service)
+                case "$state" in
+                    active|reloading)
+                        # Validate the new binary without stopping the old process first.
+                        /usr/lib/easytier-unifi/check-config
+                        systemctl try-restart easytier.service
+                        ;;
+                esac
+            fi
+        fi
+        if [ "${EASYTIER_UNIFI_RECOVERY:-}" != 1 ]; then
+            systemctl --root=/ enable easytier-unifi-recover.service
+            /usr/lib/easytier-unifi/recovery-cache refresh
+        fi
+        ;;
+esac

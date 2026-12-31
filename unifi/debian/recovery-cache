@@ -1,0 +1,131 @@
+#!/bin/sh
+set -eu
+umask 077
+
+lib=/usr/lib/easytier-unifi
+base=/data/easytier
+cache=$base/recovery
+policy=$base/boot-policy
+
+fail() {
+    printf 'easytier: recovery cache: %s\n' "$1" >&2
+    exit 1
+}
+
+safe_directory() {
+    [ ! -L "$1" ] && [ -d "$1" ] || return 1
+    metadata=$(stat -c '%u:%g:%a' -- "$1") || return 1
+    case "$metadata" in
+        0:0:*) [ "$((0${metadata##*:} & 022))" -eq 0 ] ;;
+        *) return 1 ;;
+    esac
+}
+
+safe_storage() {
+    dir=/data
+    if [ -L "$dir" ]; then
+        [ "$(stat -c '%u:%g' -- "$dir")" = 0:0 ] || return 1
+        dir=$(readlink -- "$dir") || return 1
+        case "$dir" in /*) ;; *) dir=/$dir ;; esac
+        [ "$(readlink -e -- "$dir")" = "$dir" ] || return 1
+    fi
+    while [ "$dir" != / ]; do
+        safe_directory "$dir" || return 1
+        dir=${dir%/*}
+        dir=${dir:-/}
+    done
+}
+
+prune() {
+    for old in "$cache"/generation.*; do
+        [ "$old" = "${stage:-}" ] || rm -rf -- "$old" || return 1
+    done
+}
+
+prepare() {
+    safe_storage || fail 'mount root-controlled /data before configuring the package'
+    [ -e "$base" ] || [ -L "$base" ] || mkdir -m 0700 -- "$base"
+    safe_directory "$base" || fail 'unsafe state directory'
+    [ -e "$policy" ] || [ -L "$policy" ] || mkdir -m 0700 -- "$policy"
+    safe_directory "$policy" && [ "$(stat -c %a -- "$policy")" = 700 ] || fail 'unsafe boot policy directory'
+}
+
+case "$1" in
+    prepare) prepare ;;
+    refresh)
+        prepare
+        [ -e "$cache" ] || [ -L "$cache" ] || mkdir -m 0700 -- "$cache"
+        safe_directory "$cache" && [ "$(stat -c %a -- "$cache")" = 700 ] || fail 'unsafe cache directory'
+
+        stage=$(mktemp -d "$cache/generation.XXXXXXXX")
+        committed=no
+        cleanup() {
+            [ "$committed" = no ] || return 0
+            trap '' HUP INT TERM
+            if [ "$(readlink -- "$cache/current" || :)" = "${stage##*/}" ]; then
+                if [ -L "$stage/previous" ]; then
+                    mv -Tf -- "$stage/previous" "$cache/current"
+                else
+                    rm -f -- "$cache/current"
+                fi
+                sync -f "$cache" || :
+            fi
+            rm -rf -- "$stage"
+        }
+        trap cleanup EXIT
+        trap 'exit 1' HUP INT TERM
+        tree=$stage/tree
+        mkdir -m 0755 -- "$tree" "$tree/DEBIAN"
+        while read -r mode digest path; do
+            case "$path" in
+                DEBIAN/control) install -m "$mode" "$lib/recovery-control" "$tree/$path" ;;
+                DEBIAN/*)
+                    dpkg-query --control-show easytier-unifi:arm64 "${path#DEBIAN/}" > "$tree/$path"
+                    chmod "$mode" "$tree/$path"
+                    ;;
+                *)
+                    [ ! -L "/$path" ] && [ -f "/$path" ] || fail "missing packaged file: $path"
+                    install -D -m "$mode" -- "/$path" "$tree/$path"
+                    ;;
+            esac
+            printf '%s  %s\n' "$digest" "$tree/$path" | sha256sum --check --status || fail "packaged file changed: $path"
+        done < "$lib/recovery-files"
+        install -m 0644 "$lib/recovery-files" "$tree$lib/recovery-files"
+        find "$tree" -type d -exec chmod 0755 {} +
+        TMPDIR="$stage" SOURCE_DATE_EPOCH=0 DPKG_DEB_THREADS_MAX=1 dpkg-deb \
+            --build --root-owner-group --uniform-compression -Zgzip -z6 "$tree" "$stage/package.deb" >/dev/null
+        chmod 0600 "$stage/package.deb"
+        rm -rf -- "$tree"
+        dpkg-query -W -f='${Version}\n' easytier-unifi:arm64 > "$stage/version"
+        (cd "$stage" && sha256sum package.deb > SHA256SUMS && sha256sum --check --status SHA256SUMS)
+        sync -f "$stage"
+        # The link is moved on the same filesystem; readers see one complete generation.
+        if [ -L "$cache/current" ]; then
+            ln -s -- "$(readlink -- "$cache/current")" "$stage/previous"
+        fi
+        ln -s -- "${stage##*/}" "$stage/current"
+        mv -Tf -- "$stage/current" "$cache/current"
+        sync -f "$cache" || fail 'could not commit new recovery generation'
+        trap '' HUP INT TERM
+        committed=yes
+        # A committed backup remains valid even when old generations cannot be cleaned yet.
+        rm -f -- "$stage/previous" && prune || printf 'easytier: could not clean obsolete recovery files\n' >&2
+        ;;
+    remove)
+        safe_storage || fail 'mount root-controlled /data before removing the package'
+        [ -e "$base" ] || [ -L "$base" ] || exit 0
+        safe_directory "$base" || fail 'unsafe state directory'
+        if [ -e "$cache" ] || [ -L "$cache" ]; then
+            safe_directory "$cache" || fail 'unsafe cache directory'
+            rm -f -- "$cache/current"
+            sync -f "$cache"
+            prune
+            rmdir -- "$cache"
+        fi
+        if [ -e "$policy" ] || [ -L "$policy" ]; then
+            safe_directory "$policy" || fail 'unsafe boot policy directory'
+            rm -f -- "$policy/easytier.service"
+            rmdir -- "$policy"
+        fi
+        ;;
+esac

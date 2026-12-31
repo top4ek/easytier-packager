@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'easytier: %s\n' "$1" >&2
+    exit 1
+}
+
+data=/data/easytier
+config=$data/config.toml
+tun=/dev/net/tun
+
+[ -c "$tun" ] && [ -r "$tun" ] && [ -w "$tun" ] || fail 'TUN device is unavailable'
+[ -f "$config" ] && [ -r "$config" ] && [ -s "$config" ] ||
+    fail 'configuration must be a readable, non-empty regular file'
+cd "$data"
+/usr/bin/easytier-core --check-config -c "$config" >/dev/null 2>&1 ||
+    fail 'configuration check failed'

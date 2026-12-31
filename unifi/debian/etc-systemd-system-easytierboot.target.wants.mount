@@ -1,0 +1,11 @@
+[Unit]
+Description=Expose the persistent EasyTier boot policy to systemctl
+After=ssd1.mount
+RequiresMountsFor=/data/easytier/boot-policy
+
+[Mount]
+What=/data/easytier/boot-policy
+Where=/etc/systemd/system/easytierboot.target.wants
+Type=none
+Options=bind
+DirectoryMode=0700

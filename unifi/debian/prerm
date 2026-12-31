@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+# Upgrade, failed-upgrade and deconfigure are not explicit removals.
+[ "$1" = remove ] || exit 0
+if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
+    systemctl stop easytier-unifi-recover.service
+    systemctl stop easytier.service
+    systemctl stop easytierboot.target etc-systemd-system-easytierboot.target.wants.mount
+    systemctl --no-reload disable easytier.service easytier-unifi-recover.service
+else
+    systemctl --root="${DPKG_ROOT:-/}" disable easytier.service easytier-unifi-recover.service
+fi
+if [ -z "${DPKG_ROOT:-}" ]; then
+    /usr/lib/easytier-unifi/recovery-cache remove
+fi
