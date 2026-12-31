@@ -21,4 +21,5 @@ As a router administrator I want verified, offline-installable packages for the 
 ## Outside this release
 
 No router access from Actions, firewall or route management, feed, automatic router updates, web UI, or firmware persistence guarantee.
-Source compilation is a separate future milestone.
+
+The published baseline above used upstream ZIPs. For new package builds, #7 replaces those binary inputs with the reviewed EasyTier source commit and locked Cargo dependencies. Package architecture, install paths and release gates are unchanged by this source transition.

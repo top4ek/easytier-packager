@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Build a standalone Alpine APK from verified EasyTier release binaries."""
+"""Build a standalone Alpine APK from pinned EasyTier source build outputs."""
 
 import argparse
 import os
-import re
 import struct
 import subprocess
 import sys
@@ -69,7 +68,7 @@ def _package_name(version: str, arch: str) -> str:
     return f"easytier-{version}-{arch}.apk"
 
 
-def build(tag: str, *, dist: Path, upstream: Path | None = None, arch: str = "x86_64") -> Path:
+def build(tag: str, *, dist: Path, source: Path, arch: str = "x86_64") -> Path:
     if arch not in _ELF_MACHINES:
         raise router.BuildError(f"unsupported Alpine architecture: {arch!r}")
     upstream_tag, version = router.parse_tag(tag)
@@ -80,21 +79,12 @@ def build(tag: str, *, dist: Path, upstream: Path | None = None, arch: str = "x8
 
     with tempfile.TemporaryDirectory(prefix="easytier-apk-") as temp:
         work = Path(temp)
-        if upstream is None:
-            upstream = router.download_upstream(upstream_tag, work / "upstream", arches=(arch,))
-        sums_path = upstream / "SHA256SUMS"
-        asset = f"easytier-linux-{arch}-{upstream_tag}.zip"
-        binaries, digest = router._read_upstream_archive(upstream, asset, router._read_sha256sums(sums_path))
+        binaries, binary_records = router._read_source_binaries(source, upstream_tag, arch)
         for tool, data in binaries.items():
-            _check_static_elf(data, f"{asset}:{tool}", arch=arch)
-
-        commit = (upstream / "UPSTREAM_COMMIT").read_text().strip()
-        if not re.fullmatch(r"[0-9a-f]{40}", commit):
-            raise router.BuildError("invalid upstream commit in UPSTREAM_COMMIT")
+            _check_static_elf(data, f"{arch}:{tool}", arch=arch)
         licenses = {name: (router.ROOT / path).read_bytes() for name, path in router._LICENSE_INPUTS.items()}
         provenance = router._provenance(
-            tag, apk_version, upstream_tag, commit,
-            {asset: digest, "SHA256SUMS": router._sha256_file(sums_path)},
+            tag, apk_version, upstream_tag, binary_records,
             {name: router._sha256(data) for name, data in licenses.items()},
         ).encode()
         payload = work / "payload"
@@ -140,16 +130,18 @@ def main() -> int:
     parser.add_argument("tag", help="packager tag (for example v2.7.2-1)")
     parser.add_argument("--arch", choices=_ELF_MACHINES, default="x86_64", help="target architecture (default: x86_64)")
     parser.add_argument("--dist", type=Path, required=True, help="output or extracted artifact directory")
-    parser.add_argument("--upstream", type=Path, help="trusted local upstream assets and commit for an offline build")
+    parser.add_argument("--source-dir", type=Path, help="directory with the trusted per-architecture source build output")
     parser.add_argument("--verify", action="store_true", help="check the exact filenames, checksums and provenance offline")
     args = parser.parse_args()
-    if args.verify and args.upstream is not None:
-        parser.error("--upstream cannot be used with --verify")
+    if args.verify and args.source_dir is not None:
+        parser.error("--source-dir cannot be used with --verify")
+    if not args.verify and args.source_dir is None:
+        parser.error("--source-dir is required when building")
     try:
         if args.verify:
             _verify_candidate(args.dist, args.tag, args.arch)
         else:
-            print(build(args.tag, dist=args.dist, upstream=args.upstream, arch=args.arch))
+            print(build(args.tag, dist=args.dist, source=args.source_dir, arch=args.arch))
     except (router.BuildError, router.VerificationError, OSError, UnicodeError) as exc:
         operation = "verification" if args.verify else "build"
         print(f"Alpine {operation} failed: {exc}", file=sys.stderr)

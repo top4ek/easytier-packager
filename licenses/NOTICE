@@ -1,12 +1,12 @@
 EasyTier router packages
 ========================
 
-The easytier-core and easytier-cli binaries are redistributed unmodified
-from the official EasyTier GitHub release (https://github.com/EasyTier/EasyTier).
+The easytier-core and easytier-cli binaries are compiled from the upstream
+EasyTier source tree (https://github.com/EasyTier/EasyTier).
 EasyTier is licensed under the GNU Lesser General Public License v3.0
 (see EasyTier-LICENSE), which incorporates the GNU General Public License
-v3.0 (see GPL-3.0). The exact upstream release tag, commit, asset names and
-SHA-256 digests are recorded in provenance.txt.
+v3.0 (see GPL-3.0). The exact upstream source URL, Cargo.lock SHA-256
+and executable SHA-256 digests are recorded in provenance.txt.
 
 The packaging, installation and service scripts are licensed under the
 MIT License (see PACKAGER-LICENSE).

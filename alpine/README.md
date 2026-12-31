@@ -2,18 +2,21 @@
 
 The standalone APK installs both `easytier-core` and `easytier-cli`, an OpenRC service template, a configuration example and license/source notices. It is an APKv3 for **Alpine 3.25 on x86_64 or aarch64** with `apk-tools` 3 and OpenRC 0.63.2 or newer. It does not need a glibc shim. The package creates the system user and group `easytier` and sets `/etc/easytier` to `root:easytier` mode `0750`. It does not create an instance, start a process or enable a service at boot.
 
-EasyTier v2.7.2 publishes self-contained Linux x86_64 and aarch64 archives but no 32-bit Linux x86 archive. The upstream `app-*-release.apk` files are Android apps, not Alpine packages. No 32-bit `x86` APK is produced.
+No 32-bit `x86` APK is produced. Upstream `app-*-release.apk` files are Android apps, not Alpine packages.
 
 ## Build
 
-From the repository root in an isolated Alpine 3.25 builder, use Python 3.11+, `apk-tools` 3 and authenticated `gh`. Run as root inside the builder so the package records root ownership:
+First compile from the [reviewed source pin](../source_build.py) on a native Linux build host (see [tool prerequisites](../README.md#local-verification)). Then pass the complete per-architecture output to an isolated Alpine 3.25 builder with Python 3.11+ and `apk-tools` 3. Run only the packaging command as root for correct package ownership:
 
 ```sh
-python3 alpine.py v2.7.2-2 --dist dist-alpine
-python3 alpine.py v2.7.2-2 --arch aarch64 --dist dist-alpine-aarch64
+# On the matching Linux build host:
+arch=$(uname -m)  # x86_64 or aarch64
+python3 source_build.py v2.7.2 --arch "$arch" --output "source/$arch"
+# In the Alpine builder, with source/ available:
+python3 alpine.py v2.7.2-2 --arch "$arch" --source-dir source --dist dist-alpine
 ```
 
-The default architecture is `x86_64`. The build verifies the official release archive against GitHub release metadata and the upstream checksum manifest, records the source commit and rejects executables that target the wrong architecture or require a loader. For an offline build, pass `--upstream DIR` with an independently verified `easytier-linux-<arch>-v2.7.2.zip`, its official `SHA256SUMS`, and `UPSTREAM_COMMIT` containing the verified full commit ID. A local manifest is only as trustworthy as its source. Use a fresh output directory and keep the `apk-tools` version fixed when comparing reproducible builds.
+Packaging is offline. It verifies the source pin and binary checksums and rejects executables that target the wrong architecture or require a loader. Only use source outputs from a trusted build. Use a fresh output directory and keep the `apk-tools` version fixed when comparing reproducible package builds.
 
 The unsigned build writes only `easytier-<version>-r<revision>-<arch>.apk`, `provenance.txt` and `SHA256SUMS`. The scheduled Entware/UniFi publisher does not consume it.
 

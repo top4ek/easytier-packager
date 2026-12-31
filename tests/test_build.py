@@ -2,17 +2,14 @@ from copy import copy
 import gzip
 import hashlib
 import io
-import json
 import os
 import shutil
-import stat
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
-import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,11 +17,12 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 import build as buildmod  # noqa: E402
 from publish import publish  # noqa: E402
+from source_build import PINS, TOOLS  # noqa: E402
 
 TAG = "v2.7.2-2"
 VERSION = "2.7.2-2"
 UPSTREAM = "v2.7.2"
-COMMIT = "0123456789abcdef0123456789abcdef01234567"
+COMMIT, CARGO_LOCK = PINS[UPSTREAM]
 
 TARGETS = {
     "mipsel-3.4": ("mipsel", 32, 1, 8),
@@ -65,12 +63,20 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def write_source_fixture(directory, arch, binaries):
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in TOOLS:
+        (directory / name).write_bytes(binaries[name])
+    (directory / "SOURCE").write_text(f"{COMMIT}\n{CARGO_LOCK}\n{arch}\n")
+    (directory / "SHA256SUMS").write_text("".join(f"{sha256(binaries[name])}  {name}\n" for name in TOOLS))
+
+
 class BuildTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.root = self.tmp / "root"
-        self.upstream = self.tmp / "upstream"
+        self.source = self.tmp / "source"
         self.dist = self.tmp / "dist"
         self.example = (REPO / "config.toml.example").read_bytes()
         self.write_file(self.root / "config.toml.example", self.example)
@@ -86,7 +92,7 @@ class BuildTests(unittest.TestCase):
             shutil.copy2(REPO / path, target)
         self.write_file(self.root / "entware/data/opt/etc/easytier/config.toml.example", "stale\n")
         self.binaries = {}
-        self.write_upstream()
+        self.write_source()
 
     def write_file(self, path, text, mode=0o644):
         path = Path(path)
@@ -94,29 +100,19 @@ class BuildTests(unittest.TestCase):
         path.write_bytes(text.encode() if isinstance(text, str) else text)
         path.chmod(mode)
 
-    def write_upstream(self, override=None):
-        upstream = Path(self.upstream)
-        upstream.mkdir(parents=True, exist_ok=True)
-        for arch, (zip_arch, bits, endian, machine) in TARGETS.items():
-            core = make_elf(bits, endian, machine, f"core-{arch}".encode())
-            cli = make_elf(bits, endian, machine, f"cli-{arch}".encode(), kind=3)
-            if override and zip_arch in override:
-                core = override[zip_arch].get("core", core)
-                cli = override[zip_arch].get("cli", cli)
-            self.binaries[zip_arch] = {"core": core, "cli": cli}
-            zpath = upstream / f"easytier-linux-{zip_arch}-{UPSTREAM}.zip"
-            with zipfile.ZipFile(zpath, "w") as zf:
-                zf.writestr(f"easytier-linux-{zip_arch}/easytier-core", core)
-                zf.writestr(f"easytier-linux-{zip_arch}/easytier-cli", cli)
-                zf.writestr(f"easytier-linux-{zip_arch}/easytier-web", b"unused")
-        sums = []
-        for zpath in sorted(upstream.glob("easytier-linux-*.zip")):
-            sums.append(f"{sha256(zpath.read_bytes())}  {zpath.name}")
-        (upstream / "SHA256SUMS").write_text("\n".join(sums) + "\n")
-        (upstream / "UPSTREAM_COMMIT").write_text(COMMIT + "\n")
+    def write_source(self, override=None):
+        for arch, (target, bits, endian, machine) in TARGETS.items():
+            tools = {
+                "core": make_elf(bits, endian, machine, f"core-{arch}".encode()),
+                "cli": make_elf(bits, endian, machine, f"cli-{arch}".encode(), kind=3),
+            }
+            if override:
+                tools.update(override.get(target, {}))
+            self.binaries[target] = tools
+            write_source_fixture(self.source / target, target, {f"easytier-{tool}": data for tool, data in tools.items()})
 
     def build(self, tag=TAG, dist=None):
-        return buildmod.build(tag, root=self.root, dist=dist or self.dist, upstream=self.upstream)
+        return buildmod.build(tag, root=self.root, dist=dist or self.dist, source=self.source)
 
     def read_tar(self, data):
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
@@ -176,10 +172,10 @@ class BuildTests(unittest.TestCase):
         self.assertIn(f"upstream_tag={UPSTREAM}\n", provenance)
         self.assertIn(f"upstream_commit={COMMIT}\n", provenance)
         self.assertIn(f"upstream_source=https://github.com/EasyTier/EasyTier/tree/{COMMIT}\n", provenance)
-        for arch, (zip_arch, *_rest) in TARGETS.items():
-            zname = f"easytier-linux-{zip_arch}-{UPSTREAM}.zip"
-            self.assertIn(f"asset.{zname}=sha256:{sha256((self.upstream / zname).read_bytes())}", provenance)
-        self.assertIn(f"asset.SHA256SUMS=sha256:{sha256((self.upstream / 'SHA256SUMS').read_bytes())}", provenance)
+        self.assertIn(f"upstream_cargo_lock=sha256:{CARGO_LOCK}\n", provenance)
+        for target, tools in self.binaries.items():
+            for tool, data in tools.items():
+                self.assertIn(f"binary.{target}.easytier-{tool}=sha256:{sha256(data)}\n", provenance)
         for name in ("EasyTier-LICENSE", "GPL-3.0"):
             digest = sha256((REPO / "licenses" / name).read_bytes())
             self.assertIn(f"license.{name}=sha256:{digest}", provenance)
@@ -278,46 +274,55 @@ class BuildTests(unittest.TestCase):
         self.assertFalse(self.dist.exists())
 
     def test_rejects_elf_target_mismatch(self):
-        self.write_upstream(override={"mipsel": {"core": make_elf(64, 1, 183, b"wrong")}})
+        self.write_source(override={"mipsel": {"core": make_elf(64, 1, 183, b"wrong")}})
         with self.assertRaisesRegex(buildmod.BuildError, "mipsel"):
             self.build()
 
     def test_build_rejects_invalid_executable_elf_headers(self):
         for case, binary in invalid_elf_headers(make_elf(), 64).items():
             with self.subTest(case=case):
-                self.write_upstream(override={"aarch64": {"core": binary}})
+                self.write_source(override={"aarch64": {"core": binary}})
                 out = self.tmp / case
                 with self.assertRaisesRegex(buildmod.BuildError, "easytier-core.*ELF"):
                     self.build(dist=out)
                 self.assertFalse(out.exists())
 
-    def test_rejects_upstream_checksum_mismatch(self):
-        zpath = self.upstream / f"easytier-linux-mipsel-{UPSTREAM}.zip"
-        zpath.write_bytes(zpath.read_bytes() + b"tampered")
-        with self.assertRaisesRegex(buildmod.BuildError, "SHA-256|checksum|digest"):
+    def test_rejects_source_checksum_mismatch(self):
+        binary = self.source / "mipsel/easytier-core"
+        binary.write_bytes(binary.read_bytes() + b"tampered")
+        with self.assertRaisesRegex(buildmod.BuildError, "SHA-256 checksum mismatch"):
             self.build()
+        self.assertFalse(self.dist.exists())
 
-    def test_rejects_non_regular_upstream_binaries(self):
-        zpath = self.upstream / f"easytier-linux-aarch64-{UPSTREAM}.zip"
-        sums = self.upstream / "SHA256SUMS"
-        original_sums = sums.read_text()
-        original_digest = sha256(zpath.read_bytes())
-        for tool, creator, attrs in (
-            ("core", 3, stat.S_IFLNK << 16),
-            ("cli", 3, stat.S_IFIFO << 16),
-            ("core", 0, 0x10),
-        ):
-            with self.subTest(tool=tool, creator=creator, attrs=attrs):
-                with zipfile.ZipFile(zpath, "w") as archive:
-                    for executable, binary in self.binaries["aarch64"].items():
-                        member = zipfile.ZipInfo(f"easytier-linux-aarch64/easytier-{executable}")
-                        if tool == executable:
-                            member.create_system, member.external_attr = creator, attrs
-                        archive.writestr(member, binary)
-                sums.write_text(original_sums.replace(original_digest, sha256(zpath.read_bytes())))
-                with self.assertRaisesRegex(buildmod.BuildError, f"easytier-{tool}: expected a regular file"):
+    def test_rejects_links_and_special_source_outputs(self):
+        binary = self.source / "aarch64/easytier-cli"
+        for kind in ("symlink", "fifo"):
+            with self.subTest(kind=kind):
+                binary.unlink()
+                if kind == "symlink":
+                    valid = self.tmp / "valid-cli"
+                    valid.write_bytes(self.binaries["aarch64"]["cli"])
+                    binary.symlink_to(valid)
+                else:
+                    os.mkfifo(binary)
+                with self.assertRaisesRegex(buildmod.BuildError, "easytier-cli: expected a regular file"):
                     self.build()
                 self.assertFalse(self.dist.exists())
+
+    def test_rejects_mixed_source_commits_targets_or_lockfiles(self):
+        source = self.source / "mips/SOURCE"
+        for commit, lock, arch in (("a" * 40, CARGO_LOCK, "mips"), (COMMIT, "a" * 64, "mips"),
+                                   (COMMIT, CARGO_LOCK, "mipsel")):
+            with self.subTest(commit=commit, lock=lock, arch=arch):
+                source.write_text(f"{commit}\n{lock}\n{arch}\n")
+                with self.assertRaisesRegex(buildmod.BuildError, "does not match the reviewed pin"):
+                    self.build()
+                self.assertFalse(self.dist.exists())
+
+    def test_rejects_unreviewed_upstream_version(self):
+        with self.assertRaisesRegex(buildmod.BuildError, "no reviewed EasyTier source pin for v2.7.3"):
+            self.build(tag="v2.7.3-1")
+        self.assertFalse(self.dist.exists())
 
     def test_rejects_live_config_in_entware_sources(self):
         self.write_file(self.root / "entware/data/opt/etc/easytier/config.toml", "secret = 1\n")
@@ -668,7 +673,7 @@ class BuildTests(unittest.TestCase):
         digest = b"sha256:" + b"a" * 64
 
         for key, value in (
-            (b"asset.easytier-linux-x86_64-v2.7.2.zip", digest),
+            (b"binary.x86_64.easytier-core", digest),
             (b"license.EXTRA", digest),
             (b"upstream_Release", b"https://example.invalid/release"),
             (b"notes", b"unrecognized release metadata"),
@@ -999,7 +1004,7 @@ class BuildTests(unittest.TestCase):
                 str(REPO / "build.py"),
                 TAG,
                 "--root", str(self.root),
-                "--upstream-dir", str(self.upstream),
+                "--source-dir", str(self.source),
                 "--dist", str(cli_dist),
             ],
             capture_output=True,
@@ -1010,64 +1015,6 @@ class BuildTests(unittest.TestCase):
         buildmod.verify(cli_dist, TAG, root=self.root)
         with self.assertRaisesRegex(buildmod.VerificationError, "easytier.service differs from source"):
             buildmod.verify(cli_dist, TAG)
-
-
-class UpstreamDownloadTests(unittest.TestCase):
-    def test_validate_manifest_before_downloading_any_archive(self):
-        arches = ("x86_64", "aarch64")
-        first, second = (f"easytier-linux-{arch}-{UPSTREAM}.zip" for arch in arches)
-        archives = {first: b"x86_64 archive", second: b"aarch64 archive"}
-        records = {name: f"{sha256(data)}  {name}\n" for name, data in archives.items()}
-        manifest = "".join(records.values())
-        cases = (
-            ("missing record", records[first], sha256(archives[second]), True, None,
-             f"SHA256SUMS does not list {second}"),
-            ("conflicting digest", manifest, "0" * 64, True, None, "digest disagrees with SHA256SUMS"),
-            ("untrusted cached manifest", manifest, None, False, records[first], None),
-            ("verified cached manifest", manifest, sha256(archives[second]), True, manifest, None),
-        )
-        for case, sums, second_digest, verify_sums, cached_sums, error in cases:
-            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
-                dest = Path(temp)
-                files = {"SHA256SUMS": sums.encode(), **archives}
-                digests = {
-                    "SHA256SUMS": sha256(files["SHA256SUMS"]) if verify_sums else None,
-                    first: sha256(archives[first]),
-                    second: second_digest,
-                }
-                release = {"assets": [
-                    {"name": name, "digest": f"sha256:{digest}" if digest else None}
-                    for name, digest in digests.items()
-                ]}
-                fetched = []
-
-                def gh(args, **_):
-                    if args[1] == "api":
-                        stdout = json.dumps(release) if "/releases/tags/" in args[2] else COMMIT
-                    elif args[1:3] == ["release", "download"]:
-                        name = args[args.index("--pattern") + 1]
-                        fetched.append(name)
-                        (dest / name).write_bytes(files[name])
-                        stdout = ""
-                    else:
-                        self.fail(f"unexpected gh command: {args}")
-                    return subprocess.CompletedProcess(args, 0, stdout, "")
-
-                if cached_sums is not None:
-                    (dest / "SHA256SUMS").write_text(cached_sums)
-                with patch("build.subprocess.run", side_effect=gh):
-                    if error:
-                        with self.assertRaisesRegex(buildmod.BuildError, error):
-                            buildmod.download_upstream(UPSTREAM, dest, arches=arches)
-                        self.assertEqual(fetched, ["SHA256SUMS"])
-                        self.assertFalse((dest / "UPSTREAM_COMMIT").exists())
-                    else:
-                        buildmod.download_upstream(UPSTREAM, dest, arches=arches)
-                        expected_fetches = [] if cached_sums is not None and verify_sums else ["SHA256SUMS"]
-                        self.assertEqual(fetched, [*expected_fetches, first, second])
-                        for name, data in files.items():
-                            self.assertEqual((dest / name).read_bytes(), data)
-                        self.assertEqual((dest / "UPSTREAM_COMMIT").read_text(), COMMIT + "\n")
 
 
 class RepositoryAssetTests(unittest.TestCase):

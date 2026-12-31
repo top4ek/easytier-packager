@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  select:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.select.outputs.tag }}
@@ -39,14 +39,64 @@ jobs:
           tag=$(python3 versions.py "${args[@]}")
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "${tag:-Already up to date}" >> "$GITHUB_STEP_SUMMARY"
-      - name: Build and verify all targets
-        if: steps.select.outputs.tag != ''
+
+  source:
+    needs: select
+    if: needs.select.outputs.tag != ''
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: mips
+            runner: ubuntu-24.04
+          - arch: mipsel
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile pinned EasyTier sources
         env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.select.outputs.tag }}
-        run: python3 build.py "$TAG"
+          TAG: ${{ needs.select.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libclang-dev musl-tools
+          python3 source_build.py "${TAG%-*}" --arch "$ARCH" --output "$RUNNER_TEMP/easytier-source"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.select.outputs.tag != '' && github.event_name != 'pull_request'
+        with:
+          name: router-source-${{ matrix.arch }}
+          path: ${{ runner.temp }}/easytier-source/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  build:
+    needs: [select, source]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: router-source-*
+          path: ${{ runner.temp }}/router-sources
+      - name: Build and verify all targets
+        env:
+          TAG: ${{ needs.select.outputs.tag }}
+        run: |
+          mkdir "$RUNNER_TEMP/source"
+          for arch in mips mipsel aarch64; do
+            mv "$RUNNER_TEMP/router-sources/router-source-$arch" "$RUNNER_TEMP/source/$arch"
+          done
+          python3 build.py "$TAG" --source-dir "$RUNNER_TEMP/source"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request'
         with:
           name: packages
           path: dist/
@@ -55,13 +105,13 @@ jobs:
           retention-days: 1
 
   publish:
-    needs: build
+    needs: [select, build]
     # Keep the new format private until lifecycle, recovery and integration pass (#21).
     if: >-
       vars.UNIFI_DEB_RELEASES_ENABLED == 'true' &&
       github.event_name != 'pull_request' &&
       github.ref == 'refs/heads/main' &&
-      needs.build.outputs.tag != ''
+      needs.select.outputs.tag != ''
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -76,5 +126,5 @@ jobs:
       - name: Publish verified draft
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.build.outputs.tag }}
+          TAG: ${{ needs.select.outputs.tag }}
         run: python3 publish.py "$TAG"

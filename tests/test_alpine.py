@@ -10,18 +10,17 @@ import sys
 import tempfile
 import time
 import unittest
-import zipfile
 from grp import getgrnam
 from pathlib import Path
 from pwd import getpwnam
 
 import alpine
 import build
+from test_build import CARGO_LOCK, COMMIT, write_source_fixture
 
 TAG = "v2.7.2-1"
 ARCH = platform.machine()
 MACHINE = {"x86_64": 62, "aarch64": 183}
-ASSET = f"easytier-linux-{ARCH}-v2.7.2.zip"
 
 
 def executable(*, machine=62, segment=1):
@@ -32,31 +31,27 @@ def executable(*, machine=62, segment=1):
     return header + program
 
 
-def fixture_upstream(root, *, machine):
-    upstream = root / "upstream"
-    upstream.mkdir()
-    archive = upstream / ASSET
-    with zipfile.ZipFile(archive, "w") as zf:
-        for name in ("easytier-core", "easytier-cli"):
-            zf.writestr(f"easytier-v2.7.2/{name}", executable(machine=machine))
-    (upstream / "UPSTREAM_COMMIT").write_text("a" * 40 + "\n")
-    (upstream / "SHA256SUMS").write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {ASSET}\n")
-    return upstream
+def fixture_source(root, *, machine):
+    source = root / "source"
+    write_source_fixture(source / ARCH, ARCH, dict.fromkeys(("easytier-core", "easytier-cli"),
+                                                           executable(machine=machine)))
+    return source
 
 
 class TestAlpine(unittest.TestCase):
     def test_candidate_verification_requires_exact_files_and_checksum_records(self):
         package = "easytier-2.7.2-r2-aarch64.apk"
         provenance = "provenance.txt"
-        commit = "a" * 40
+        commit = COMMIT
         digest = "sha256:" + "b" * 64
-        asset = "asset.easytier-linux-aarch64-v2.7.2.zip"
+        asset = "binary.aarch64.easytier-core"
         metadata = (
             "tag=v2.7.2-2\nversion=2.7.2-r2\nupstream_tag=v2.7.2\n"
             "upstream_repo=EasyTier/EasyTier\n"
             "upstream_release=https://github.com/EasyTier/EasyTier/releases/tag/v2.7.2\n"
             f"upstream_commit={commit}\nupstream_source=https://github.com/EasyTier/EasyTier/tree/{commit}\n"
-            f"{asset}={digest}\nasset.SHA256SUMS={digest}\n"
+            f"upstream_cargo_lock=sha256:{CARGO_LOCK}\n"
+            f"{asset}={digest}\nbinary.aarch64.easytier-cli={digest}\n"
             f"license.EasyTier-LICENSE={digest}\nlicense.GPL-3.0={digest}\n"
             f"license.NOTICE={digest}\nlicense.PACKAGER-LICENSE={digest}\n"
         ).encode()
@@ -84,7 +79,7 @@ class TestAlpine(unittest.TestCase):
         for case, changed, error in (
             ("stale tag", metadata.replace(b"tag=v2.7.2-2", b"tag=v2.7.2-1"), "provenance tag mismatch"),
             ("stale APK version", metadata.replace(b"2.7.2-r2", b"2.7.2-r1"), "provenance version mismatch"),
-            ("wrong upstream archive", metadata.replace(b"linux-aarch64", b"linux-x86_64"),
+            ("wrong build target", metadata.replace(b"binary.aarch64", b"binary.x86_64"),
              f"provenance missing digest for {asset}"),
             ("duplicate tag", metadata + b"tag=v2.7.2-2\n", "duplicate provenance key: tag"),
             ("unexpected field", metadata + b"extra=1\n", "unexpected provenance fields"),
@@ -115,15 +110,16 @@ class TestAlpine(unittest.TestCase):
         x86 = "easytier-2.7.2-r2-x86_64.apk"
         arm = "easytier-2.7.2-r2-aarch64.apk"
         provenance = "provenance.txt"
-        commit = "a" * 40
+        commit = COMMIT
         digest = "sha256:" + "b" * 64
-        arm_asset = f"asset.easytier-linux-aarch64-v2.7.2.zip={digest}\n"
+        arm_asset = f"binary.aarch64.easytier-core={digest}\nbinary.aarch64.easytier-cli={digest}\n"
         metadata = (
             "tag=v2.7.2-2\nversion=2.7.2-r2\nupstream_tag=v2.7.2\n"
             "upstream_repo=EasyTier/EasyTier\n"
             "upstream_release=https://github.com/EasyTier/EasyTier/releases/tag/v2.7.2\n"
             f"upstream_commit={commit}\nupstream_source=https://github.com/EasyTier/EasyTier/tree/{commit}\n"
-            f"asset.easytier-linux-x86_64-v2.7.2.zip={digest}\n{arm_asset}asset.SHA256SUMS={digest}\n"
+            f"upstream_cargo_lock=sha256:{CARGO_LOCK}\n"
+            f"binary.x86_64.easytier-core={digest}\nbinary.x86_64.easytier-cli={digest}\n{arm_asset}"
             f"license.EasyTier-LICENSE={digest}\nlicense.GPL-3.0={digest}\n"
             f"license.NOTICE={digest}\nlicense.PACKAGER-LICENSE={digest}\n"
         )
@@ -135,7 +131,7 @@ class TestAlpine(unittest.TestCase):
             ("extra asset", files | {"extra": b""}, None, "v2.7.2-2", "extra="),
             ("changed arm APK", files, arm, "v2.7.2-2", f"SHA-256 mismatch for {arm}"),
             ("per-arch provenance", files | {provenance: metadata.replace(arm_asset, "").encode()}, None,
-             "v2.7.2-2", "provenance missing digest for asset.easytier-linux-aarch64-v2.7.2.zip"),
+             "v2.7.2-2", "provenance missing digest for binary.aarch64.easytier-core"),
             ("stale provenance", files | {provenance: metadata.replace("tag=v2.7.2-2", "tag=v2.7.2-1").encode()},
              None, "v2.7.2-2", "provenance tag mismatch"),
         ):
@@ -170,16 +166,16 @@ class TestAlpine(unittest.TestCase):
                 alpine._check_static_elf(data, "fixture", arch="x86_64")
 
     @unittest.skipUnless(os.geteuid() == 0 and shutil.which("apk"), "requires root and Alpine apk-tools 3")
-    def test_reproducible_package_and_invalid_upstream(self):
+    def test_reproducible_package_and_invalid_source_output(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            upstream = fixture_upstream(root, machine=MACHINE[ARCH])
-            archive = upstream / ASSET
+            source = fixture_source(root, machine=MACHINE[ARCH])
+            binary = source / ARCH / "easytier-core"
 
-            first = alpine.build(TAG, dist=root / "first", upstream=upstream, arch=ARCH)
+            first = alpine.build(TAG, dist=root / "first", source=source, arch=ARCH)
             old_umask = os.umask(0o077)
             try:
-                second = alpine.build(TAG, dist=root / "second", upstream=upstream, arch=ARCH)
+                second = alpine.build(TAG, dist=root / "second", source=source, arch=ARCH)
             finally:
                 os.umask(old_umask)
             name = f"easytier-2.7.2-r1-{ARCH}.apk"
@@ -197,27 +193,27 @@ class TestAlpine(unittest.TestCase):
             self.assertFalse((extract / "etc/runlevels").exists())
             licenses = extract / "usr/share/licenses/easytier"
             self.assertEqual((licenses / "provenance.txt").read_bytes(), (first / "provenance.txt").read_bytes())
-            for license_name, source in build._LICENSE_INPUTS.items():
-                self.assertEqual((licenses / license_name).read_bytes(), (build.ROOT / source).read_bytes())
+            for license_name, license_path in build._LICENSE_INPUTS.items():
+                self.assertEqual((licenses / license_name).read_bytes(), (build.ROOT / license_path).read_bytes())
 
-            archive.write_bytes(b"corrupt")
+            binary.write_bytes(b"corrupt")
             rejected = root / "rejected"
             with self.assertRaisesRegex(build.BuildError, "checksum mismatch"):
-                alpine.build(TAG, dist=rejected, upstream=upstream, arch=ARCH)
+                alpine.build(TAG, dist=rejected, source=source, arch=ARCH)
             self.assertFalse(rejected.exists())
 
     @unittest.skipUnless(os.geteuid() == 0 and shutil.which("apk"), "requires root and Alpine apk-tools 3")
-    def test_rejects_mislabeled_upstream_archive(self):
+    def test_rejects_mislabeled_source_output(self):
         wrong_machine = next(machine for arch, machine in MACHINE.items() if arch != ARCH)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            upstream = fixture_upstream(root, machine=wrong_machine)
+            source = fixture_source(root, machine=wrong_machine)
             rejected = root / "rejected"
             with self.assertRaisesRegex(build.BuildError, f"ELF64 {ARCH}"):
-                alpine.build(TAG, dist=rejected, upstream=upstream, arch=ARCH)
+                alpine.build(TAG, dist=rejected, source=source, arch=ARCH)
             self.assertFalse(rejected.exists())
 
-    @unittest.skipUnless(os.environ.get("EASYTIER_ALPINE_UPSTREAM"), "requires a disposable Alpine OpenRC container")
+    @unittest.skipUnless(os.environ.get("EASYTIER_ALPINE_SOURCE"), "requires a disposable Alpine OpenRC container")
     def test_unsigned_install_named_services_upgrade_and_remove(self):
         etc = Path("/etc/easytier")
         init = Path("/etc/init.d")
@@ -225,7 +221,7 @@ class TestAlpine(unittest.TestCase):
         client = "easytier.client-1"
         tun = Path("/dev/net/tun")
         secret = "local-integration-test-secret"
-        upstream = Path(os.environ["EASYTIER_ALPINE_UPSTREAM"])
+        source = Path(os.environ["EASYTIER_ALPINE_SOURCE"])
         candidate = os.environ.get("EASYTIER_ALPINE_CANDIDATE_DIR")
         revision = os.environ.get("EASYTIER_ALPINE_REVISION", "2")
 
@@ -259,7 +255,7 @@ class TestAlpine(unittest.TestCase):
                 self.assertIn("UNTRUSTED", result.stdout)
 
             def package(package_revision, dist):
-                alpine.build(f"v2.7.2-{package_revision}", dist=dist, upstream=upstream, arch=ARCH)
+                alpine.build(f"v2.7.2-{package_revision}", dist=dist, source=source, arch=ARCH)
                 subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=dist, check=True)
                 return str(dist / f"easytier-2.7.2-r{package_revision}-{ARCH}.apk")
 

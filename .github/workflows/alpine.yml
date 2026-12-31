@@ -16,6 +16,7 @@ permissions:
 jobs:
   alpine:
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
     env:
       EASYTIER_ALPINE_REVISION: ${{ github.event_name == 'pull_request' && '2' || inputs.revision }}
     strategy:
@@ -36,12 +37,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Fetch and verify official Alpine test inputs
+      - name: Compile pinned EasyTier sources
         env:
-          GH_TOKEN: ${{ github.token }}
           ALPINE_ARCH: ${{ matrix.arch }}
         run: |
-          python3 -c 'from pathlib import Path; import os, build; build.download_upstream("v2.7.2", Path("alpine-test-upstream"), arches=(os.environ["ALPINE_ARCH"],))'
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libclang-dev musl-tools
+          python3 source_build.py v2.7.2 --arch "$ALPINE_ARCH" --output "$RUNNER_TEMP/source/$ALPINE_ARCH"
       - name: Test unsigned offline APK lifecycle on Alpine 3.25
         run: |
           docker build --tag easytier-alpine-test - <<'DOCKERFILE'
@@ -54,8 +56,8 @@ jobs:
           fi
           mkdir -p "$RUNNER_TEMP/alpine-output"
           docker run --rm --init --network none --cap-add NET_ADMIN --device /dev/net/tun:/tmp/host-tun \
-            -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/alpine-output:/output" -w /repo \
-            -e PYTHONDONTWRITEBYTECODE=1 -e EASYTIER_ALPINE_UPSTREAM=/repo/alpine-test-upstream \
+            -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/source:/source:ro" -v "$RUNNER_TEMP/alpine-output:/output" -w /repo \
+            -e PYTHONDONTWRITEBYTECODE=1 -e EASYTIER_ALPINE_SOURCE=/source \
             -e EASYTIER_ALPINE_REVISION \
             -e EASYTIER_ALPINE_CANDIDATE_DIR=/output/candidate easytier-alpine-test sh -ec '
               mkdir -p /run/openrc

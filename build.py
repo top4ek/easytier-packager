@@ -7,7 +7,6 @@ import argparse
 import gzip
 import hashlib
 import io
-import json
 import os
 import re
 import shutil
@@ -18,15 +17,15 @@ import sys
 import tarfile
 import tempfile
 import tomllib
-import zipfile
 import zlib
 from pathlib import Path, PurePosixPath
 
+from source_build import BuildError, TOOLS, UPSTREAM_REPO, binary_digests, pin
+
 ROOT = Path(__file__).resolve().parent
-UPSTREAM_REPO = "EasyTier/EasyTier"
 TAG_RE = re.compile(r"v(\d+\.\d+\.\d+)-([1-9]\d*)")
 
-# Entware architectures map to the upstream release zip architecture and ELF identity
+# Entware architectures map to the source build architecture and ELF identity
 # (class, endianness, e_machine): ELFCLASS32=1, ELFCLASS64=2, ELFDATA2LSB=1, ELFDATA2MSB=2,
 # EM_MIPS=8, EM_AARCH64=183.
 IPK_ARCHES = {
@@ -56,10 +55,6 @@ UNIFI_FILE_MODES = {
     UNIFI_UNIT: 0o644,
     **{f"{UNIFI_DOC}/{name}": 0o644 for name in (*_LICENSE_INPUTS, "config.toml.example", "provenance.txt")},
 }
-
-
-class BuildError(Exception):
-    pass
 
 
 class VerificationError(Exception):
@@ -240,157 +235,21 @@ def _read_tar_gz_bytes(data: bytes, label: str, error=BuildError) -> dict[str, t
     return members
 
 
-def _gh_stdout(args: list[str]) -> str:
-    try:
-        result = subprocess.run(["gh", *args], capture_output=True, text=True)
-    except OSError as exc:
-        raise BuildError(f"failed to run gh: {exc}") from exc
-    if result.returncode != 0:
-        raise BuildError(f"gh {' '.join(args)} failed: {result.stderr.strip()}")
-    return result.stdout
+def _read_source_binaries(source_dir: Path, tag: str, arch: str) -> tuple[dict[str, bytes], dict[str, str]]:
+    directory = source_dir / arch
+    expected = binary_digests(directory, tag, arch)
+    binaries = {}
+    for tool, digest in expected.items():
+        data = (directory / tool).read_bytes()
+        if _sha256(data) != digest:
+            raise BuildError(f"{arch}: SHA-256 checksum mismatch for {tool}")
+        binaries[tool] = data
+    return binaries, {f"binary.{arch}.{tool}": f"sha256:{digest}" for tool, digest in expected.items()}
 
 
-def _gh_json(args: list[str]):
-    stdout = _gh_stdout(args)
-    try:
-        return json.loads(stdout)
-    except json.JSONDecodeError as exc:
-        raise BuildError(f"gh returned invalid JSON: {exc}") from exc
-
-
-def _gh_upstream_commit(upstream_tag: str) -> str:
-    commit = _gh_stdout([
-        "api", f"repos/{UPSTREAM_REPO}/commits/{upstream_tag}", "--jq", ".sha",
-    ]).strip().strip('"')
-    if not re.fullmatch(r"[0-9a-f]{40}", commit):
-        raise BuildError(f"could not resolve upstream commit for {upstream_tag}: {commit!r}")
-    return commit
-
-
-def _asset_sha256(asset: dict) -> str | None:
-    digest = asset.get("digest") or ""
-    if digest.startswith("sha256:"):
-        value = digest.split(":", 1)[1].lower()
-        if re.fullmatch(r"[0-9a-f]{64}", value):
-            return value
-    return None
-
-
-def download_upstream(upstream_tag: str, dest: Path, *, arches: tuple[str, ...] = UPSTREAM_ARCHES) -> Path:
-    dest.mkdir(parents=True, exist_ok=True)
-    release = _gh_json(["api", f"repos/{UPSTREAM_REPO}/releases/tags/{upstream_tag}"])
-    assets = {asset.get("name"): asset for asset in release.get("assets", [])}
-    required = [f"easytier-linux-{arch}-{upstream_tag}.zip" for arch in arches]
-
-    def fetch(name: str) -> Path:
-        result = subprocess.run(
-            ["gh", "release", "download", upstream_tag, "--repo", UPSTREAM_REPO,
-             "--pattern", name, "--dir", str(dest), "--clobber"],
-            capture_output=True, text=True,
-        )
-        if result.returncode != 0:
-            raise BuildError(f"failed to download {name} from {upstream_tag}: {result.stderr.strip()}")
-        return dest / name
-
-    for name in required + ["SHA256SUMS"]:
-        if name not in assets:
-            raise BuildError(f"upstream release {upstream_tag} has no asset named {name}")
-
-    sums_path = dest / "SHA256SUMS"
-    sums_digest = _asset_sha256(assets["SHA256SUMS"])
-    if not sums_digest or not sums_path.is_file() or _sha256_file(sums_path) != sums_digest:
-        fetch("SHA256SUMS")
-        if sums_digest and _sha256_file(sums_path) != sums_digest:
-            raise BuildError(f"SHA-256 mismatch for downloaded SHA256SUMS from {upstream_tag}")
-    published_sums = _read_sha256sums(sums_path)
-
-    for name in required:
-        expected = published_sums.get(name)
-        if expected is None:
-            raise BuildError(f"upstream SHA256SUMS does not list {name}")
-        github_digest = _asset_sha256(assets[name])
-        if github_digest is not None and github_digest != expected:
-            raise BuildError(f"upstream digest disagrees with SHA256SUMS for {name}")
-
-    for name in required:
-        expected = published_sums[name]
-        target = dest / name
-        if not target.is_file() or _sha256_file(target) != expected:
-            fetch(name)
-        actual = _sha256_file(target)
-        if actual != expected:
-            raise BuildError(f"SHA-256 mismatch for downloaded {name}: expected {expected}, got {actual}")
-
-    (dest / "UPSTREAM_COMMIT").write_text(_gh_upstream_commit(upstream_tag) + "\n")
-    return dest
-
-
-def _read_sha256sums(path: Path) -> dict[str, str]:
-    if not path.is_file():
-        raise BuildError(f"missing upstream SHA256SUMS: {path}")
-    sums: dict[str, str] = {}
-    line_re = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
-    for line_number, line in enumerate(path.read_text().splitlines(), 1):
-        if not line.strip():
-            continue
-        match = line_re.fullmatch(line)
-        if not match:
-            raise BuildError(f"malformed SHA256SUMS line {line_number}: {line!r}")
-        name = match.group(2)
-        if name in sums:
-            raise BuildError(f"duplicate SHA256SUMS entry: {name}")
-        sums[name] = match.group(1).lower()
-    return sums
-
-
-def _read_upstream_archive(upstream_dir: Path, name: str, sums: dict[str, str]) -> tuple[dict[str, bytes], str]:
-    expected = sums.get(name)
-    if expected is None:
-        raise BuildError(f"upstream SHA256SUMS does not list {name}")
-    path = upstream_dir / name
-    if not path.is_file():
-        raise BuildError(f"missing upstream asset: {path}")
-    actual = _sha256_file(path)
-    if actual != expected:
-        raise BuildError(f"SHA-256 checksum mismatch for {name}: expected {expected}, got {actual}")
-    binaries: dict[str, bytes] = {}
-    try:
-        with zipfile.ZipFile(path) as archive:
-            for tool in ("easytier-core", "easytier-cli"):
-                members = [
-                    member for member in archive.infolist()
-                    if not member.is_dir() and PurePosixPath(member.filename).name == tool
-                ]
-                if len(members) != 1:
-                    raise BuildError(f"{name}: expected exactly one {tool}, found {len(members)}")
-                member = members[0]
-                # Unix ZIP producers can omit the file type; reject only explicit non-regular types.
-                file_type = stat.S_IFMT(member.external_attr >> 16) if member.create_system == 3 else 0
-                if member.external_attr & 0x10 or file_type not in (0, stat.S_IFREG):
-                    raise BuildError(f"{name}: {member.filename}: expected a regular file")
-                binaries[tool] = archive.read(member)
-    except zipfile.BadZipFile as exc:
-        raise BuildError(f"{name}: invalid zip archive: {exc}") from exc
-    return binaries, actual
-
-
-def _load_upstream_binaries(upstream_dir: Path, upstream_tag: str) -> tuple[dict[tuple[str, str], bytes], dict[str, str]]:
-    sums = _read_sha256sums(upstream_dir / "SHA256SUMS")
-    asset_digests: dict[str, str] = {}
-    binaries: dict[tuple[str, str], bytes] = {}
-    for upstream_arch in UPSTREAM_ARCHES:
-        name = f"easytier-linux-{upstream_arch}-{upstream_tag}.zip"
-        tools, asset_digests[name] = _read_upstream_archive(upstream_dir, name, sums)
-        for tool, data in tools.items():
-            _check_elf_arch(data, upstream_arch, f"{name}:{tool}")
-            binaries[(upstream_arch, tool)] = data
-    sums_path = upstream_dir / "SHA256SUMS"
-    asset_digests["SHA256SUMS"] = _sha256_file(sums_path)
-    return binaries, asset_digests
-
-
-def _provenance(tag: str, version: str, upstream_tag: str, upstream_commit: str,
-                asset_digests: dict[str, str], license_digests: dict[str, str]) -> str:
+def _provenance(tag: str, version: str, upstream_tag: str,
+                binary_records: dict[str, str], license_digests: dict[str, str]) -> str:
+    upstream_commit, upstream_lock = pin(upstream_tag)
     lines = [
         f"tag={tag}",
         f"version={version}",
@@ -399,9 +258,10 @@ def _provenance(tag: str, version: str, upstream_tag: str, upstream_commit: str,
         f"upstream_repo={UPSTREAM_REPO}",
         f"upstream_release=https://github.com/{UPSTREAM_REPO}/releases/tag/{upstream_tag}",
         f"upstream_source=https://github.com/{UPSTREAM_REPO}/tree/{upstream_commit}",
+        f"upstream_cargo_lock=sha256:{upstream_lock}",
     ]
-    for name in sorted(asset_digests):
-        lines.append(f"asset.{name}=sha256:{asset_digests[name]}")
+    for key, digest in sorted(binary_records.items()):
+        lines.append(f"{key}={digest}")
     for name in sorted(license_digests):
         lines.append(f"license.{name}=sha256:{license_digests[name]}")
     return "\n".join(lines) + "\n"
@@ -523,17 +383,17 @@ def _deb_files(package: Path, option: str, expected: dict[str, int]) -> dict[str
     return files
 
 
-def _build_into(stage: Path, tag: str, root: Path, upstream_dir: Path) -> None:
+def _build_into(stage: Path, tag: str, root: Path, source_dir: Path) -> None:
     upstream_tag, version = parse_tag(tag)
     _, ipk_names, unifi_name = package_names(tag)
-    binaries, asset_digests = _load_upstream_binaries(upstream_dir, upstream_tag)
-    commit_file = upstream_dir / "UPSTREAM_COMMIT"
-    if commit_file.is_file():
-        upstream_commit = commit_file.read_text().strip()
-        if not re.fullmatch(r"[0-9a-f]{40}", upstream_commit):
-            raise BuildError(f"invalid upstream commit in {commit_file}: {upstream_commit!r}")
-    else:
-        upstream_commit = _gh_upstream_commit(upstream_tag)
+    binaries = {}
+    binary_records = {}
+    for arch in UPSTREAM_ARCHES:
+        tools, records = _read_source_binaries(source_dir, upstream_tag, arch)
+        binary_records.update(records)
+        for tool, data in tools.items():
+            _check_elf_arch(data, arch, f"{arch}:{tool}")
+            binaries[(arch, tool)] = data
 
     config_path = root / "config.toml.example"
     license_paths = {name: root / path for name, path in _LICENSE_INPUTS.items()}
@@ -544,7 +404,7 @@ def _build_into(stage: Path, tag: str, root: Path, upstream_dir: Path) -> None:
     licenses = {name: path.read_bytes() for name, path in license_paths.items()}
     license_digests = {name: _sha256(data) for name, data in licenses.items()}
     provenance_bytes = _provenance(
-        tag, version, upstream_tag, upstream_commit, asset_digests, license_digests,
+        tag, version, upstream_tag, binary_records, license_digests,
     ).encode()
 
     # Entware inputs.
@@ -616,20 +476,15 @@ def _publish_stage(stage: Path, dist: Path) -> None:
         raise
 
 
-def build(tag: str, *, root: Path = ROOT, dist: Path | None = None, upstream: Path | None = None) -> Path:
+def build(tag: str, *, source: Path, root: Path = ROOT, dist: Path | None = None) -> Path:
     root = Path(root)
     parse_tag(tag)
     dist = Path(dist) if dist is not None else root / "dist"
     _check_output_dir(dist)
     with tempfile.TemporaryDirectory(prefix="easytier-build-") as work:
-        work_path = Path(work)
-        if upstream is None:
-            upstream_dir = download_upstream(parse_tag(tag)[0], work_path / "upstream")
-        else:
-            upstream_dir = Path(upstream)
-        stage = work_path / "stage"
+        stage = Path(work) / "stage"
         stage.mkdir()
-        _build_into(stage, tag, root, upstream_dir)
+        _build_into(stage, tag, root, source)
         verify(stage, tag, root=root)
         _publish_stage(stage, dist)
     return dist
@@ -746,33 +601,36 @@ def _verify_provenance(data: bytes, *, tag: str, version: str, upstream_tag: str
     except UnicodeDecodeError as exc:
         raise VerificationError("provenance.txt is not valid UTF-8") from exc
     values = _parse_provenance(provenance)
+    commit, lock = pin(upstream_tag, VerificationError)
     expected_provenance = {
         "tag": tag,
         "version": version,
         "upstream_tag": upstream_tag,
         "upstream_repo": UPSTREAM_REPO,
         "upstream_release": f"https://github.com/{UPSTREAM_REPO}/releases/tag/{upstream_tag}",
+        "upstream_commit": commit,
+        "upstream_source": f"https://github.com/{UPSTREAM_REPO}/tree/{commit}",
+        "upstream_cargo_lock": f"sha256:{lock}",
     }
     for key, value in expected_provenance.items():
         if values.get(key) != value:
             raise VerificationError(f"provenance {key} mismatch")
-    commit = values.get("upstream_commit", "")
-    if not re.fullmatch(r"[0-9a-f]{40}", commit):
-        raise VerificationError("provenance missing upstream_commit")
-    if values.get("upstream_source") != f"https://github.com/{UPSTREAM_REPO}/tree/{commit}":
-        raise VerificationError("provenance upstream_source mismatch")
     digest_keys = (
-        "asset.SHA256SUMS",
-        *(f"asset.easytier-linux-{arch}-{upstream_tag}.zip" for arch in arches),
+        *(f"binary.{arch}.{tool}" for arch in arches for tool in TOOLS),
         *(f"license.{name}" for name in _LICENSE_INPUTS),
     )
     for key in digest_keys:
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", values.get(key, "")):
             raise VerificationError(f"provenance missing digest for {key}")
-    unexpected = values.keys() - expected_provenance.keys() - {"upstream_commit", "upstream_source", *digest_keys}
+    unexpected = values.keys() - expected_provenance.keys() - set(digest_keys)
     if unexpected:
         raise VerificationError(f"unexpected provenance fields: {sorted(unexpected)!r}")
     return values
+
+
+def _verify_binary_digest(data: bytes, arch: str, tool: str, values: dict[str, str], label: str) -> None:
+    if values[f"binary.{arch}.{tool}"] != f"sha256:{_sha256(data)}":
+        raise VerificationError(f"{label}: {tool} differs from its source build digest")
 
 
 def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
@@ -846,6 +704,8 @@ def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
         cli = _require_file(data_members, "./opt/bin/easytier-cli", name)
         _check_elf_arch(core, upstream_arch, f"{name}:easytier-core", VerificationError)
         _check_elf_arch(cli, upstream_arch, f"{name}:easytier-cli", VerificationError)
+        _verify_binary_digest(core, upstream_arch, "easytier-core", values, name)
+        _verify_binary_digest(cli, upstream_arch, "easytier-cli", values, name)
         if upstream_arch == unifi_upstream_arch:
             shared_binaries.update({"easytier-core": core, "easytier-cli": cli})
         _verify_bundled_licenses(data_members, license_prefix, name, provenance_bytes, values)
@@ -877,10 +737,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("tag", help="release tag, e.g. v2.7.2-1")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent, help="repository/platform root")
     parser.add_argument("--dist", type=Path, default=None, help="output directory (default: <root>/dist)")
-    parser.add_argument("--upstream-dir", type=Path, default=None, help="pre-downloaded upstream assets directory")
+    parser.add_argument("--source-dir", type=Path, required=True, help="directory with per-architecture source build outputs")
     args = parser.parse_args(argv)
     try:
-        dist = build(args.tag, root=args.root, dist=args.dist, upstream=args.upstream_dir)
+        dist = build(args.tag, root=args.root, dist=args.dist, source=args.source_dir)
     except (BuildError, VerificationError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
