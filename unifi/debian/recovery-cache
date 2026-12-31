@@ -58,8 +58,19 @@ case "$1" in
         safe_directory "$cache" && [ "$(stat -c %a -- "$cache")" = 700 ] || fail 'unsafe cache directory'
 
         stage=$(mktemp -d "$cache/generation.XXXXXXXX")
+        committed=no
         cleanup() {
-            [ "$(readlink -- "$cache/current" || :)" = "${stage##*/}" ] || rm -rf -- "$stage"
+            [ "$committed" = no ] || return 0
+            trap '' HUP INT TERM
+            if [ "$(readlink -- "$cache/current" || :)" = "${stage##*/}" ]; then
+                if [ -L "$stage/previous" ]; then
+                    mv -Tf -- "$stage/previous" "$cache/current"
+                else
+                    rm -f -- "$cache/current"
+                fi
+                sync -f "$cache" || :
+            fi
+            rm -rf -- "$stage"
         }
         trap cleanup EXIT
         trap 'exit 1' HUP INT TERM
@@ -94,15 +105,9 @@ case "$1" in
         fi
         ln -s -- "${stage##*/}" "$stage/current"
         mv -Tf -- "$stage/current" "$cache/current"
-        if ! sync -f "$cache"; then
-            if [ -L "$stage/previous" ]; then
-                mv -Tf -- "$stage/previous" "$cache/current"
-            else
-                rm -f -- "$cache/current"
-            fi
-            sync -f "$cache" || :
-            fail 'could not commit new recovery generation'
-        fi
+        sync -f "$cache" || fail 'could not commit new recovery generation'
+        trap '' HUP INT TERM
+        committed=yes
         # A committed backup remains valid even when old generations cannot be cleaned yet.
         rm -f -- "$stage/previous" && prune || printf 'easytier: could not clean obsolete recovery files\n' >&2
         ;;

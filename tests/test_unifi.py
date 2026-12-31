@@ -65,6 +65,11 @@ case "$1" in
                 umount -cn "$wants"
                 rm -f /run/policy-mounted
             fi
+        elif [ "$2" = easytier-unifi-recover.service ]; then
+            if [ -f /run/boot-racing ]; then
+                : > /run/active
+                rm -f /run/boot-racing
+            fi
         else
             rm -f /run/active
         fi
@@ -167,6 +172,12 @@ if [ -f /run/fail-cache ]; then
             printf 'fixture: recovery filesystem write failed\\n' >&2
             exit 1
             ;;
+        signal:*/recovery)
+            printf 'fixture: recovery filesystem interrupted\\n' >&2
+            read -r _ _ _ parent _ < /proc/self/stat
+            kill -TERM "$parent"
+            exit 0
+            ;;
     esac
 fi
 exec /usr/bin/fixture/sync "$@"
@@ -242,10 +253,11 @@ exec /usr/bin/fixture/sync "$@"
         self.install()
         old = self.backup.resolve()
         fault = self.run_dir / "fail-cache"
-        for phase in ("staging", "commit"):
+        for phase in ("staging", "commit", "signal"):
             with self.subTest(phase=phase):
                 fault.write_text(f"{phase}\n")
-                self.assertIn("recovery filesystem write failed", self.install("1.0-2", ok=False))
+                message = "interrupted" if phase == "signal" else "write failed"
+                self.assertIn(f"recovery filesystem {message}", self.install("1.0-2", ok=False))
                 self.assertEqual(self.backup.resolve(), old)
                 self.assert_backup_version("1.0-1")
                 self.assertEqual(list(self.backup.parent.glob("generation.*")), [old])
@@ -539,11 +551,13 @@ exec /usr/bin/fixture/sync "$@"
         shared_hook = self.root / "data/on_boot.d/other.sh"
         shared_hook.parent.mkdir()
         shared_hook.write_bytes(b"unrelated")
+        (self.run_dir / "boot-racing").touch()
         self.dpkg("--remove", PACKAGE)
         self.assert_config()
         self.assertFalse(self.active.exists())
         self.assertFalse(self.unit.exists())
         self.assertFalse(self.enabled.is_symlink())
+        self.assertFalse(self.trigger.is_symlink())
         self.assertFalse(self.backup.parent.exists())
         self.assertFalse(self.policy.parent.exists())
         self.dpkg("--remove", PACKAGE)
