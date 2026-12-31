@@ -35,7 +35,7 @@ TARGETS = {
 IPK_NAMES = {f"easytier_{VERSION}_{arch}.ipk" for arch in TARGETS}
 UNIFI_NAME = f"easytier-unifi_{VERSION}_arm64.deb"
 UNIFI_DOC = "./usr/share/doc/easytier-unifi"
-UNIFI_UNIT = "./lib/systemd/system/easytier.service"
+UNIFI_UNIT = "./usr/lib/systemd/system/easytier.service"
 UNIFI_CHECK = "./usr/lib/easytier-unifi/check-config"
 RELEASE_FILES = IPK_NAMES | {UNIFI_NAME, "SHA256SUMS", "provenance.txt"}
 

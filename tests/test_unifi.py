@@ -93,7 +93,7 @@ class DebianLifecycle(unittest.TestCase):
         self.manager = self.run_dir / "systemd/system"
         self.manager.mkdir(parents=True)
         self.enabled = self.root / "etc/systemd/system/multi-user.target.wants" / UNIT
-        self.unit = self.root / "lib/systemd/system" / UNIT
+        self.unit = self.root / "usr/lib/systemd/system" / UNIT
         self.active = self.run_dir / "active"
         self.tun = self.root / "dev/net/tun"
         self.tun.parent.mkdir(parents=True)
