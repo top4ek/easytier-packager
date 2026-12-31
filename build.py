@@ -615,7 +615,7 @@ def _read_source_files(root: Path, paths: tuple[str, ...]) -> dict[str, bytes]:
     try:
         return {path: (root / path).read_bytes() for path in paths}
     except OSError as exc:
-        raise VerificationError(f"cannot read lifecycle source: {exc}") from exc
+        raise VerificationError(f"cannot read package source: {exc}") from exc
 
 
 def _verify_source_files(members: dict[str, tuple[bytes | None, int, bool, str]],
@@ -706,7 +706,12 @@ def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
     ))
     unifi_sources = _read_source_files(root / "unifi", ("install.sh", "easytier.service"))
 
-    examples: dict[str, bytes] = {}
+    config_example = _read_source_files(root, ("config.toml.example",))["config.toml.example"]
+    try:
+        tomllib.loads(config_example.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise VerificationError("source config.toml.example is not valid UTF-8 TOML") from exc
+
     unifi_upstream_arch = UNIFI_ARCH[0]
     shared_binaries: dict[str, bytes] = {}
     for arch, (upstream_arch, _spec) in IPK_ARCHES.items():
@@ -743,7 +748,8 @@ def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
         payload_bytes = sum(len(data) for data, _mode, _is_dir, _link in data_members.values() if data is not None)
         if _require_file(control_members, "./control", control_label) != _control_text(version, arch, payload_bytes):
             raise VerificationError(f"{name}: control metadata does not match the generated package metadata")
-        examples[name] = _require_file(data_members, "./opt/etc/easytier/config.toml.example", name)
+        if _require_file(data_members, "./opt/etc/easytier/config.toml.example", name) != config_example:
+            raise VerificationError(f"{name}: config.toml.example differs from source")
         core = _require_file(data_members, "./opt/bin/easytier-core", name)
         cli = _require_file(data_members, "./opt/bin/easytier-cli", name)
         _check_elf_arch(core, upstream_arch, f"{name}:easytier-core", VerificationError)
@@ -762,23 +768,14 @@ def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
         *(f"licenses/{license_name}" for license_name in _LICENSE_INPUTS),
     ), unifi_name, executables=("install.sh", "bin/easytier-core", "bin/easytier-cli"))
     _verify_source_files(unifi, unifi_sources, unifi_name)
-    examples[unifi_name] = _require_file(unifi, "config.toml.example", unifi_name)
+    if _require_file(unifi, "config.toml.example", unifi_name) != config_example:
+        raise VerificationError(f"{unifi_name}: config.toml.example differs from source")
     for tool, entware_binary in shared_binaries.items():
         binary = _require_file(unifi, f"bin/{tool}", unifi_name)
         _check_elf_arch(binary, unifi_upstream_arch, f"{unifi_name}:{tool}", VerificationError)
         if binary != entware_binary:
             raise VerificationError(f"{unifi_name}: {tool} differs from the Entware AArch64 package")
     _verify_bundled_licenses(unifi, "licenses", unifi_name, provenance_bytes, values)
-
-    remaining = iter(examples.items())
-    reference_name, reference = next(remaining)
-    for name, example in remaining:
-        if example != reference:
-            raise VerificationError(f"{name}: config.toml.example differs from {reference_name}")
-    try:
-        tomllib.loads(reference.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        raise VerificationError(f"{reference_name}: config.toml.example is not valid UTF-8 TOML") from exc
 
 
 def main(argv: list[str] | None = None) -> int:
