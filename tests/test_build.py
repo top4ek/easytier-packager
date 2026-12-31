@@ -70,11 +70,8 @@ class BuildTests(unittest.TestCase):
         self.dist = self.tmp / "dist"
         self.example = (REPO / "config.toml.example").read_bytes()
         self.write_file(self.root / "config.toml.example", self.example)
-        self.write_file(self.root / "LICENSE", "MIT test\n")
-        self.write_file(self.root / "licenses/EasyTier-LICENSE", "LGPL test\n")
-        self.write_file(self.root / "licenses/GPL-3.0", "GPL test\n")
-        self.write_file(self.root / "licenses/NOTICE", "NOTICE test\n")
         for path in (
+            "LICENSE", "licenses/EasyTier-LICENSE", "licenses/GPL-3.0", "licenses/NOTICE",
             "entware/data/opt/etc/init.d/S99easytier",
             "entware/data/opt/share/easytier/service.sh",
             "entware/control/postinst", "entware/control/prerm",
@@ -163,8 +160,9 @@ class BuildTests(unittest.TestCase):
             zname = f"easytier-linux-{zip_arch}-{UPSTREAM}.zip"
             self.assertIn(f"asset.{zname}=sha256:{sha256((self.upstream / zname).read_bytes())}", provenance)
         self.assertIn(f"asset.SHA256SUMS=sha256:{sha256((self.upstream / 'SHA256SUMS').read_bytes())}", provenance)
-        self.assertIn(f"license.EasyTier-LICENSE=sha256:{sha256(b'LGPL test\n')}", provenance)
-        self.assertIn(f"license.GPL-3.0=sha256:{sha256(b'GPL test\n')}", provenance)
+        for name in ("EasyTier-LICENSE", "GPL-3.0"):
+            digest = sha256((REPO / "licenses" / name).read_bytes())
+            self.assertIn(f"license.{name}=sha256:{digest}", provenance)
         for name in IPK_NAMES | {UNIFI_NAME}:
             self.assertNotIn(f"package.{name}=", provenance)
 
@@ -707,7 +705,7 @@ class BuildTests(unittest.TestCase):
         original_sums = sums.read_text().splitlines()
 
         def previous_revision(data):
-            return b"Previous revision\n" + data
+            return bytes([data[0] ^ 1]) + data[1:]
 
         for package in sorted(IPK_NAMES | {UNIFI_NAME}):
             path = out / package
@@ -732,6 +730,32 @@ class BuildTests(unittest.TestCase):
                     finally:
                         path.write_bytes(original)
                         sums.write_text("\n".join(original_sums) + "\n")
+
+    def test_publisher_rejects_licenses_from_a_different_checkout(self):
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.tmp)
+
+        for name, source in (
+            ("EasyTier-LICENSE", "licenses/EasyTier-LICENSE"),
+            ("GPL-3.0", "licenses/GPL-3.0"),
+            ("NOTICE", "licenses/NOTICE"),
+            ("PACKAGER-LICENSE", "LICENSE"),
+        ):
+            with self.subTest(license=name):
+                path = self.root / source
+                original = path.read_bytes()
+                path.write_bytes(b"Previous revision\n" + original)
+                try:
+                    out = self.build()
+                finally:
+                    path.write_bytes(original)
+                try:
+                    with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                        with self.assertRaisesRegex(buildmod.VerificationError,
+                                                    f"license digest differs from source: {name}"):
+                            publish(TAG)
+                finally:
+                    shutil.rmtree(out)
 
     def test_build_rejects_invalid_shared_config_example(self):
         for index, example in enumerate((b"instance_name = [\n", b'instance_name = "\xff"\n')):
