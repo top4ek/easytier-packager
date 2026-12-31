@@ -2,6 +2,7 @@ from copy import copy
 import gzip
 import hashlib
 import io
+import json
 import os
 import shutil
 import struct
@@ -963,6 +964,64 @@ class BuildTests(unittest.TestCase):
         buildmod.verify(cli_dist, TAG, root=self.root)
         with self.assertRaisesRegex(buildmod.VerificationError, "easytier.service differs from source"):
             buildmod.verify(cli_dist, TAG)
+
+
+class UpstreamDownloadTests(unittest.TestCase):
+    def test_validate_manifest_before_downloading_any_archive(self):
+        arches = ("x86_64", "aarch64")
+        first, second = (f"easytier-linux-{arch}-{UPSTREAM}.zip" for arch in arches)
+        archives = {first: b"x86_64 archive", second: b"aarch64 archive"}
+        records = {name: f"{sha256(data)}  {name}\n" for name, data in archives.items()}
+        manifest = "".join(records.values())
+        cases = (
+            ("missing record", records[first], sha256(archives[second]), True, None,
+             f"SHA256SUMS does not list {second}"),
+            ("conflicting digest", manifest, "0" * 64, True, None, "digest disagrees with SHA256SUMS"),
+            ("untrusted cached manifest", manifest, None, False, records[first], None),
+            ("verified cached manifest", manifest, sha256(archives[second]), True, manifest, None),
+        )
+        for case, sums, second_digest, verify_sums, cached_sums, error in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                dest = Path(temp)
+                files = {"SHA256SUMS": sums.encode(), **archives}
+                digests = {
+                    "SHA256SUMS": sha256(files["SHA256SUMS"]) if verify_sums else None,
+                    first: sha256(archives[first]),
+                    second: second_digest,
+                }
+                release = {"assets": [
+                    {"name": name, "digest": f"sha256:{digest}" if digest else None}
+                    for name, digest in digests.items()
+                ]}
+                fetched = []
+
+                def gh(args, **_):
+                    if args[1] == "api":
+                        stdout = json.dumps(release) if "/releases/tags/" in args[2] else COMMIT
+                    elif args[1:3] == ["release", "download"]:
+                        name = args[args.index("--pattern") + 1]
+                        fetched.append(name)
+                        (dest / name).write_bytes(files[name])
+                        stdout = ""
+                    else:
+                        self.fail(f"unexpected gh command: {args}")
+                    return subprocess.CompletedProcess(args, 0, stdout, "")
+
+                if cached_sums is not None:
+                    (dest / "SHA256SUMS").write_text(cached_sums)
+                with patch("build.subprocess.run", side_effect=gh):
+                    if error:
+                        with self.assertRaisesRegex(buildmod.BuildError, error):
+                            buildmod.download_upstream(UPSTREAM, dest, arches=arches)
+                        self.assertEqual(fetched, ["SHA256SUMS"])
+                        self.assertFalse((dest / "UPSTREAM_COMMIT").exists())
+                    else:
+                        buildmod.download_upstream(UPSTREAM, dest, arches=arches)
+                        expected_fetches = [] if cached_sums is not None and verify_sums else ["SHA256SUMS"]
+                        self.assertEqual(fetched, [*expected_fetches, first, second])
+                        for name, data in files.items():
+                            self.assertEqual((dest / name).read_bytes(), data)
+                        self.assertEqual((dest / "UPSTREAM_COMMIT").read_text(), COMMIT + "\n")
 
 
 class RepositoryAssetTests(unittest.TestCase):
