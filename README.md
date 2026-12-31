@@ -31,7 +31,7 @@ Use **Actions > Router packages > Run workflow** on `main` for an immediate chec
 A lower upstream version never triggers a downgrade.
 
 Pull requests build without publishing.
-Router releases are gated separately from merging. Leave `UNIFI_DEB_RELEASES_ENABLED` unset until the operator approves publication under #22. The daily check remains scheduled; Alpine releases are unaffected.
+On `main`, scheduled and manual runs publish the complete verified router set when a new release tag is selected: three Entware IPKs, the UniFi DEB, `provenance.txt` and `SHA256SUMS`.
 Only the publication job receives write access.
 A failed upload leaves an unpublished draft that the next attempt can resume.
 A draft marked as a prerelease is not resumed by the stable publisher; if it blocks the intended tag, inspect it in GitHub before retrying.

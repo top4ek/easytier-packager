@@ -21,7 +21,7 @@ As a router administrator I want verified, offline-installable packages for the 
    Record recovery failures in the local journal without leaking config or secrets. No external notifications or required controller credentials.
 4. Test through public interfaces without QEMU. Verify the three IPKs, one ARM64 DEB, provenance and SHA256SUMS before touching a draft; inspect the DEB without installing it or executing package scripts in the publisher.
    Reuse a matching interrupted draft without replacing published assets. Wait at most 60 seconds for a newly created draft to become visible rather than creating a duplicate.
-   Keep the daily schedule and manual rebuild. Pin actions, give only the publisher write access, and gate publication on separate operator approval.
+   Keep the daily schedule and manual rebuild. Pin actions and give only the publisher write access. On `main`, publish the complete verified set when a release tag is selected; never publish from a pull request.
 
 ## Outside this release
 
