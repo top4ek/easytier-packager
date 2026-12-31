@@ -662,18 +662,10 @@ def _verify_artifact_set(directory: Path, names: set[str]) -> None:
             raise VerificationError(f"SHA-256 mismatch for {name}")
 
 
-def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
+def _verify_provenance(data: bytes, *, tag: str, version: str, upstream_tag: str,
+                       arches: tuple[str, ...]) -> dict[str, str]:
     try:
-        upstream_tag, version = parse_tag(tag)
-    except BuildError as exc:
-        raise VerificationError(str(exc)) from exc
-    directory = Path(directory)
-    names, ipk_names, unifi_name = package_names(tag)
-    _verify_artifact_set(directory, names)
-
-    provenance_bytes = (directory / "provenance.txt").read_bytes()
-    try:
-        provenance = provenance_bytes.decode("utf-8")
+        provenance = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise VerificationError("provenance.txt is not valid UTF-8") from exc
     values = _parse_provenance(provenance)
@@ -694,7 +686,7 @@ def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
         raise VerificationError("provenance upstream_source mismatch")
     digest_keys = (
         "asset.SHA256SUMS",
-        *(f"asset.easytier-linux-{arch}-{upstream_tag}.zip" for arch in UPSTREAM_ARCHES),
+        *(f"asset.easytier-linux-{arch}-{upstream_tag}.zip" for arch in arches),
         *(f"license.{name}" for name in _LICENSE_INPUTS),
     )
     for key in digest_keys:
@@ -703,6 +695,20 @@ def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
     unexpected = values.keys() - expected_provenance.keys() - {"upstream_commit", "upstream_source", *digest_keys}
     if unexpected:
         raise VerificationError(f"unexpected provenance fields: {sorted(unexpected)!r}")
+    return values
+
+
+def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
+    try:
+        upstream_tag, version = parse_tag(tag)
+    except BuildError as exc:
+        raise VerificationError(str(exc)) from exc
+    directory = Path(directory)
+    names, ipk_names, unifi_name = package_names(tag)
+    _verify_artifact_set(directory, names)
+    provenance_bytes = (directory / "provenance.txt").read_bytes()
+    values = _verify_provenance(provenance_bytes, tag=tag, version=version, upstream_tag=upstream_tag,
+                                arches=UPSTREAM_ARCHES)
 
     license_sources = _read_source_files(root, tuple(_LICENSE_INPUTS.values()))
     for name, path in _LICENSE_INPUTS.items():

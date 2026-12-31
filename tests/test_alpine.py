@@ -48,8 +48,24 @@ class TestAlpine(unittest.TestCase):
     def test_candidate_verification_requires_exact_files_and_checksum_records(self):
         package = "easytier-2.7.2-r2-aarch64.apk"
         provenance = "provenance.txt"
-        files = {package: b"APK fixture", provenance: b"provenance fixture\n"}
-        records = {name: f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode() for name, data in files.items()}
+        commit = "a" * 40
+        digest = "sha256:" + "b" * 64
+        asset = "asset.easytier-linux-aarch64-v2.7.2.zip"
+        metadata = (
+            "tag=v2.7.2-2\nversion=2.7.2-r2\nupstream_tag=v2.7.2\n"
+            "upstream_repo=EasyTier/EasyTier\n"
+            "upstream_release=https://github.com/EasyTier/EasyTier/releases/tag/v2.7.2\n"
+            f"upstream_commit={commit}\nupstream_source=https://github.com/EasyTier/EasyTier/tree/{commit}\n"
+            f"{asset}={digest}\nasset.SHA256SUMS={digest}\n"
+            f"license.EasyTier-LICENSE={digest}\nlicense.GPL-3.0={digest}\n"
+            f"license.NOTICE={digest}\nlicense.PACKAGER-LICENSE={digest}\n"
+        ).encode()
+        files = {package: b"APK fixture", provenance: metadata}
+
+        def record(name, data):
+            return f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode()
+
+        records = {name: record(name, data) for name, data in files.items()}
         manifest = b"".join(records.values())
         cases = (
             ("valid", files, manifest, "v2.7.2-2", "aarch64", None),
@@ -65,6 +81,17 @@ class TestAlpine(unittest.TestCase):
             ("changed provenance", files | {provenance: b"changed"}, manifest, "v2.7.2-2", "aarch64",
              f"mismatch for {provenance}"),
         )
+        for case, changed, error in (
+            ("stale tag", metadata.replace(b"tag=v2.7.2-2", b"tag=v2.7.2-1"), "provenance tag mismatch"),
+            ("stale APK version", metadata.replace(b"2.7.2-r2", b"2.7.2-r1"), "provenance version mismatch"),
+            ("wrong upstream archive", metadata.replace(b"linux-aarch64", b"linux-x86_64"),
+             f"provenance missing digest for {asset}"),
+            ("duplicate tag", metadata + b"tag=v2.7.2-2\n", "duplicate provenance key: tag"),
+            ("unexpected field", metadata + b"extra=1\n", "unexpected provenance fields"),
+            ("invalid UTF-8", metadata + b"\xff", "provenance.txt is not valid UTF-8"),
+        ):
+            sums = records[package] + record(provenance, changed)
+            cases += ((case, files | {provenance: changed}, sums, "v2.7.2-2", "aarch64", error),)
         for case, entries, sums, tag, arch, error in cases:
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
@@ -144,7 +171,7 @@ class TestAlpine(unittest.TestCase):
             self.assertFalse(rejected.exists())
 
     @unittest.skipUnless(os.environ.get("EASYTIER_ALPINE_UPSTREAM"), "requires a disposable Alpine OpenRC container")
-    def test_manual_install_named_services_upgrade_and_remove(self):
+    def test_trusted_install_named_services_upgrade_and_remove(self):
         etc = Path("/etc/easytier")
         init = Path("/etc/init.d")
         beacon = "easytier.beacon"
@@ -178,17 +205,29 @@ class TestAlpine(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp:
             apk = ("apk", "--network=no")
+            private_key = Path(temp) / "ci-signing-key.pem"
+            public_key = Path("/etc/apk/keys/ci-signing-key.pub")
+            run("openssl", "genpkey", "-quiet", "-algorithm", "RSA", "-out", str(private_key))
+
+            def signed_copy(path):
+                copy = Path(temp) / Path(path).name
+                shutil.copyfile(path, copy)
+                run(*apk, "adbsign", "--allow-untrusted", "--sign-key", str(private_key), str(copy))
+                return str(copy)
 
             def package(package_revision, dist):
                 alpine.build(f"v2.7.2-{package_revision}", dist=dist, upstream=upstream, arch=ARCH)
                 subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=dist, check=True)
                 return str(dist / f"easytier-2.7.2-r{package_revision}-{ARCH}.apk")
 
-            first = package(1, Path(temp) / "r1")
+            first = signed_copy(package(1, Path(temp) / "r1"))
             untrusted = run(*apk, "add", first, check=False)
             self.assertNotEqual(untrusted.returncode, 0)
             self.assertIn("UNTRUSTED", untrusted.stdout)
-            run(*apk, "add", "--allow-untrusted", first)
+            run("openssl", "pkey", "-in", str(private_key), "-pubout", "-out", str(public_key))
+            self.addCleanup(public_key.unlink)
+            run(*apk, "verify", first)
+            run(*apk, "add", first)
             user = getpwnam("easytier")
             group = getgrnam("easytier")
             self.assertNotEqual(user.pw_uid, 0)
@@ -296,7 +335,13 @@ class TestAlpine(unittest.TestCase):
             package(revision, rebuild_dist)
             for name in (Path(upgrade).name, "provenance.txt", "SHA256SUMS"):
                 run("cmp", str(upgrade_dist / name), str(rebuild_dist / name))
-            run(*apk, "add", "--allow-untrusted", upgrade)
+            untrusted = run(*apk, "add", upgrade, check=False)
+            self.assertNotEqual(untrusted.returncode, 0)
+            self.assertIn("UNTRUSTED", untrusted.stdout)
+            run(*apk, "info", "--exists", "easytier=2.7.2-r1")
+            signed_upgrade = signed_copy(upgrade)
+            run(*apk, "verify", signed_upgrade)
+            run(*apk, "add", signed_upgrade)
             run(*apk, "info", "--exists", f"easytier=2.7.2-r{revision}")
             self.assertEqual(getpwnam("easytier").pw_uid, user.pw_uid)
             self.assertEqual((etc.stat().st_gid, stat.S_IMODE(etc.stat().st_mode)), (group.gr_gid, 0o750))
