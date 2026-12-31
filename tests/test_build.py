@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -262,6 +263,28 @@ class BuildTests(unittest.TestCase):
         zpath.write_bytes(zpath.read_bytes() + b"tampered")
         with self.assertRaisesRegex(buildmod.BuildError, "SHA-256|checksum|digest"):
             self.build()
+
+    def test_rejects_non_regular_upstream_binaries(self):
+        zpath = self.upstream / f"easytier-linux-aarch64-{UPSTREAM}.zip"
+        sums = self.upstream / "SHA256SUMS"
+        original_sums = sums.read_text()
+        original_digest = sha256(zpath.read_bytes())
+        for tool, creator, attrs in (
+            ("core", 3, stat.S_IFLNK << 16),
+            ("cli", 3, stat.S_IFIFO << 16),
+            ("core", 0, 0x10),
+        ):
+            with self.subTest(tool=tool, creator=creator, attrs=attrs):
+                with zipfile.ZipFile(zpath, "w") as archive:
+                    for executable, binary in self.binaries["aarch64"].items():
+                        member = zipfile.ZipInfo(f"easytier-linux-aarch64/easytier-{executable}")
+                        if tool == executable:
+                            member.create_system, member.external_attr = creator, attrs
+                        archive.writestr(member, binary)
+                sums.write_text(original_sums.replace(original_digest, sha256(zpath.read_bytes())))
+                with self.assertRaisesRegex(buildmod.BuildError, f"easytier-{tool}: expected a regular file"):
+                    self.build()
+                self.assertFalse(self.dist.exists())
 
     def test_rejects_live_config_in_platform_sources(self):
         self.write_file(self.root / "entware/data/opt/etc/easytier/config.toml", "secret = 1\n")

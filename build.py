@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -348,12 +349,17 @@ def _read_upstream_archive(upstream_dir: Path, name: str, sums: dict[str, str]) 
         with zipfile.ZipFile(path) as archive:
             for tool in ("easytier-core", "easytier-cli"):
                 members = [
-                    member for member in archive.namelist()
-                    if not member.endswith("/") and PurePosixPath(member).name == tool
+                    member for member in archive.infolist()
+                    if not member.is_dir() and PurePosixPath(member.filename).name == tool
                 ]
                 if len(members) != 1:
                     raise BuildError(f"{name}: expected exactly one {tool}, found {len(members)}")
-                binaries[tool] = archive.read(members[0])
+                member = members[0]
+                # Unix ZIP producers can omit the file type; reject only explicit non-regular types.
+                file_type = stat.S_IFMT(member.external_attr >> 16) if member.create_system == 3 else 0
+                if member.external_attr & 0x10 or file_type not in (0, stat.S_IFREG):
+                    raise BuildError(f"{name}: {member.filename}: expected a regular file")
+                binaries[tool] = archive.read(member)
     except zipfile.BadZipFile as exc:
         raise BuildError(f"{name}: invalid zip archive: {exc}") from exc
     return binaries, actual
