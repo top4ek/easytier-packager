@@ -46,6 +46,8 @@ UNIFI_DOC = f"usr/share/doc/{UNIFI_PACKAGE_NAME}"
 UNIFI_UNIT = "usr/lib/systemd/system/easytier.service"
 _UNIFI_BOOT_TARGET = "easytierboot.target"
 _UNIFI_POLICY_MOUNT = "etc-systemd-system-easytierboot.target.wants.mount"
+_UNIFI_TRIGGER = "etc/systemd/system/easytier-unifi-recover.service"
+_UNIFI_RESTORE = "etc/easytier-unifi/recover"
 UNIFI_BINARIES = ("usr/bin/easytier-core", "usr/bin/easytier-cli")
 _UNIFI_CHECK = "usr/lib/easytier-unifi/check-config"
 _UNIFI_CACHE = "usr/lib/easytier-unifi/recovery-cache"
@@ -55,6 +57,8 @@ _UNIFI_SCRIPTS = ("postinst", "prerm", "postrm")
 _UNIFI_SOURCES = {
     UNIFI_UNIT: "easytier.service",
     **{f"usr/lib/systemd/system/{unit}": unit for unit in (_UNIFI_BOOT_TARGET, _UNIFI_POLICY_MOUNT)},
+    _UNIFI_TRIGGER: "easytier-unifi-recover.service",
+    _UNIFI_RESTORE: "recover",
     _UNIFI_CHECK: "check-config",
     _UNIFI_CACHE: "recovery-cache",
     **{f"DEBIAN/{name}": name for name in _UNIFI_SCRIPTS},
@@ -70,6 +74,8 @@ UNIFI_FILE_MODES = {
     **dict.fromkeys(UNIFI_BINARIES, 0o755),
     UNIFI_UNIT: 0o644,
     **{f"usr/lib/systemd/system/{unit}": 0o644 for unit in (_UNIFI_BOOT_TARGET, _UNIFI_POLICY_MOUNT)},
+    _UNIFI_TRIGGER: 0o644,
+    _UNIFI_RESTORE: 0o644,
     _UNIFI_CHECK: 0o755,
     _UNIFI_CACHE: 0o755,
     _UNIFI_RECOVERY_CONTROL: 0o644,
@@ -486,7 +492,7 @@ def _unifi_control(version: str) -> bytes:
         "Section: net\n"
         "Priority: optional\n"
         "Maintainer: easytier-packager <top4ek@users.noreply.github.com>\n"
-        "Depends: systemd\n"
+        "Depends: systemd, python3:any\n"
         "Description: EasyTier mesh VPN core and CLI for UniFi OS\n"
     ).encode()
 

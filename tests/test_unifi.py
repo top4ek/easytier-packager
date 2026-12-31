@@ -4,8 +4,11 @@ Opt in as root in a disposable Linux container, or on CI: every dpkg and
 systemctl operation targets a temporary chroot, never the outer system.
 """
 
+import fcntl
+import hashlib
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -18,17 +21,23 @@ import build
 PACKAGE = "easytier-unifi"
 UNIT = "easytier.service"
 POLICY = "etc-systemd-system-easytierboot.target.wants.mount"
+RECOVER = "easytier-unifi-recover.service"
 CONFIG = b'network_secret = "test secret"\n'
 SYSTEMCTL = b"""#!/bin/sh
 set -eu
 fail=
 policy=etc-systemd-system-easytierboot.target.wants.mount
 wants=/etc/systemd/system/easytierboot.target.wants
+trigger=/etc/systemd/system/multi-user.target.wants/easytier-unifi-recover.service
 if [ -f /run/fail ]; then read -r fail < /run/fail; fi
 if [ "$fail" = "$1" ] && [ "$1" != try-restart ]; then exit 1; fi
 case "$1" in
     daemon-reload) ;;
     show)
+        if [ "${5:-}" = ubnt-dpkg-restore.service ] && [ -f /run/vendor-restoring ]; then
+            printf 'activating\n'
+            exit 0
+        fi
         if [ -f /run/active ]; then printf 'active\n'; else printf 'inactive\n'; fi
         ;;
     start|try-restart)
@@ -62,10 +71,16 @@ case "$1" in
     enable)
         ln -sf /usr/lib/systemd/system/easytier.service "$wants/easytier.service"
         ;;
-    --no-reload|--root=/)
-        [ "$2" = disable ] && [ "$3" = easytier.service ]
-        rm -f "$wants/easytier.service"
+    --root=/)
+        if [ "$2" = enable ]; then
+            [ "$3" = easytier-unifi-recover.service ]
+            mkdir -p "${trigger%/*}"
+            ln -sf /etc/systemd/system/easytier-unifi-recover.service "$trigger"
+        else
+            rm -f "$wants/easytier.service" "$trigger"
+        fi
         ;;
+    --no-reload) rm -f "$wants/easytier.service" "$trigger" ;;
     *) exit 99 ;;
 esac
 """
@@ -94,10 +109,12 @@ class DebianLifecycle(unittest.TestCase):
             payload["usr/bin/easytier-core"] = CORE.replace(b"VERSION", version.encode())
             build._make_unifi(cls.work / f"renamed-{version}.deb", version, payload)
         cls.programs = {}
-        utilities = ("rm", "mkdir", "stat", "mktemp", "install", "dpkg-query", "chmod",
+        utilities = ("rm", "mkdir", "stat", "mktemp", "install", "dpkg-query", "dpkg-split", "chmod",
                      "sha256sum", "dpkg-deb", "tar", "sync", "ln", "mv", "rmdir", "readlink", "mount", "umount")
-        for destination, source in (("/bin/sh", "/bin/sh"),
-                                    *((f"/usr/bin/{name}", shutil.which(name)) for name in utilities)):
+        for destination, source in (
+            ("/bin/sh", "/bin/sh"), ("/usr/bin/python3", "/usr/bin/python3"), ("/usr/bin/dpkg-real", shutil.which("dpkg")),
+            *((f"/usr/bin/{name}", shutil.which(name)) for name in utilities),
+        ):
             cls.programs[destination] = source
             libs = subprocess.check_output(["ldd", source], text=True)
             for library in re.findall(r"(?:=>\s+|^\s*)(/\S+)", libs, re.M):
@@ -105,6 +122,7 @@ class DebianLifecycle(unittest.TestCase):
 
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.work)))
+        (self.root / "tmp").mkdir(mode=0o1777)
         proc = self.root / "proc"
         proc.mkdir()
         self.run_checked("mount", "-t", "proc", "-o", "ro,nosuid,nodev,noexec", "proc", proc)
@@ -136,15 +154,21 @@ class DebianLifecycle(unittest.TestCase):
         ctl.write_bytes(SYSTEMCTL)
         ctl.chmod(0o755)
         sync = self.root / "usr/bin/sync"
-        sync.rename(sync.with_name("sync-real"))
+        real_sync = sync.parent / "fixture/sync"
+        real_sync.parent.mkdir()
+        sync.rename(real_sync)
         sync.write_text("""#!/bin/sh
 if [ -e /run/fail-cache ] && [ -f "${2:-}/package.deb" ]; then
     printf 'fixture: recovery filesystem write failed\\n' >&2
     exit 1
 fi
-exec /usr/bin/sync-real "$@"
+exec /usr/bin/fixture/sync "$@"
 """)
         sync.chmod(0o755)
+        dpkg = self.root / "usr/bin/dpkg"
+        dpkg.write_text('#!/bin/sh\nexec /usr/bin/dpkg-real --force-architecture,depends,bad-path "$@"\n')
+        dpkg.chmod(0o755)
+        self.trigger = self.root / "etc/systemd/system/multi-user.target.wants" / RECOVER
 
     def unmount_policy(self):
         marker = self.run_dir / "policy-mounted"
@@ -243,6 +267,143 @@ exec /usr/bin/sync-real "$@"
         self.enable()
         self.assertTrue(self.policy.is_symlink())
         self.assertFalse(self.active.exists())
+
+    def run_boot_trigger(self, *, ok=True):
+        self.assertTrue(self.trigger.is_symlink())
+        definition = self.root / self.trigger.readlink().relative_to("/")
+        command = next(line.removeprefix("ExecStart=") for line in definition.read_text().splitlines()
+                       if line.startswith("ExecStart="))
+        stdlib = Path(subprocess.check_output(
+            ["/usr/bin/python3", "-c", "import sysconfig; print(sysconfig.get_path('stdlib'))"], text=True).strip())
+        target = self.root / stdlib.relative_to("/")
+        if not target.exists():
+            target.mkdir(parents=True)
+            self.run_checked("mount", "--bind", stdlib, target)
+            self.addCleanup(self.run_checked, "umount", target)
+            self.run_checked("mount", "-o", "remount,bind,ro", target)
+        return self.chroot(*shlex.split(command), ok=ok)
+
+    def lose_package_files(self):
+        self.unmount_policy()
+        shutil.rmtree(self.pkgdb)
+        self.pkgdb.mkdir()
+        (self.pkgdb / "status").touch()
+        for path in (self.unit, self.root / "usr/bin/easytier-core"):
+            path.unlink()
+
+    def test_boot_trigger_restores_missing_package_and_starts_enabled_service_once(self):
+        self.install()
+        self.seed_config()
+        self.enable()
+        old_cache = self.backup.resolve()
+        self.lose_package_files()
+        self.assertFalse(self.unit.exists())
+        self.run_boot_trigger()
+        self.assertTrue(self.unit.is_file())
+        self.assert_config()
+        self.assertEqual(self.backup.resolve(), old_cache)
+        self.assertEqual((self.run_dir / "starts").read_text(), "1.0-1\n")
+        self.run_boot_trigger()
+        self.assertEqual((self.run_dir / "starts").read_text(), "1.0-1\n")
+
+    def test_boot_accepts_root_owned_data_alias_and_rejects_writable_storage_parent(self):
+        disk = self.root / "ssd1"
+        disk.mkdir()
+        self.data.parent.rename(disk / ".data")
+        (self.root / "data").symlink_to("ssd1/.data")
+        disk.chmod(0o777)
+        self.assertIn("root-controlled /data", self.install(ok=False))
+        disk.chmod(0o755)
+        self.install()
+        self.lose_package_files()
+        disk.chmod(0o777)
+        self.assertIn("unsafe recovery path", self.run_boot_trigger(ok=False))
+        disk.chmod(0o755)
+        self.run_boot_trigger()
+        self.assertTrue(self.unit.is_file())
+
+    def test_boot_is_quiet_when_installed_and_restores_disabled_without_starting(self):
+        self.install()
+        backup = self.backup / "package.deb"
+        original = backup.read_bytes()
+        backup.unlink()
+        self.assertEqual(self.run_boot_trigger(), "")
+        self.assertFalse(backup.exists())
+        self.assertFalse(self.active.exists())
+
+        backup.write_bytes(original)
+        backup.chmod(0o600)
+        (self.run_dir / "easytier-unifi-boot-ready").unlink()
+        self.lose_package_files()
+        self.assertEqual(self.run_boot_trigger(), "")
+        self.assertTrue(self.unit.is_file())
+        self.assertFalse(self.policy.is_symlink())
+        self.assertFalse(self.active.exists())
+
+    def test_boot_rejects_missing_corrupt_wrong_version_and_wrong_architecture(self):
+        self.install()
+        package = self.backup / "package.deb"
+        original = package.read_bytes()
+        self.lose_package_files()
+        package.unlink()
+        self.assertIn("recovery input missing", self.run_boot_trigger(ok=False))
+        package.write_bytes(b"corrupt")
+        package.chmod(0o600)
+        self.assertIn("backup checksum mismatch", self.run_boot_trigger(ok=False))
+        package.write_bytes(original)
+        version = self.backup / "version"
+        version.write_text("1.0-2\n")
+        self.assertIn("identity, architecture or version mismatch", self.run_boot_trigger(ok=False))
+        version.write_text("1.0-1\n")
+
+        tree = self.root / "wrong-arch"
+        self.run_checked("dpkg-deb", "--raw-extract", package, tree)
+        control = tree / "DEBIAN/control"
+        control.write_text(control.read_text().replace("Architecture: arm64", "Architecture: amd64"))
+        self.run_checked("dpkg-deb", "--build", tree, package)
+        package.chmod(0o600)
+        digest = hashlib.sha256(package.read_bytes()).hexdigest()
+        (self.backup / "SHA256SUMS").write_text(f"{digest}  package.deb\n")
+        self.assertIn("identity, architecture or version mismatch", self.run_boot_trigger(ok=False))
+        self.assertFalse(self.unit.exists())
+        self.assertFalse(self.active.exists())
+
+    def test_boot_defers_to_another_installer_and_rejects_half_configured_state(self):
+        self.install()
+        self.lose_package_files()
+        with (self.pkgdb / "lock-frontend").open("ab") as lock:
+            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIn("package manager is busy", self.run_boot_trigger(ok=False))
+        vendor = self.run_dir / "vendor-restoring"
+        vendor.touch()
+        self.assertIn("UniFi package restoration is still active", self.run_boot_trigger(ok=False))
+        vendor.unlink()
+        self.assertFalse(self.unit.exists())
+
+        self.dpkg("--unpack", self.work / "renamed-1.0-2.deb")
+        self.assertIn("not fully configured", self.run_boot_trigger(ok=False))
+        self.assertIn(b"1.0-2", (self.root / "usr/bin/easytier-core").read_bytes())
+
+    def test_boot_reports_install_and_configuration_failures_without_secrets(self):
+        self.install()
+        self.seed_config()
+        self.enable()
+        self.lose_package_files()
+        fault = self.run_dir / "fail"
+        fault.write_text("daemon-reload\n")
+        self.assertIn("offline dpkg installation failed", self.run_boot_trigger(ok=False))
+        fault.unlink()
+        self.dpkg("--configure", PACKAGE)
+        (self.run_dir / "invalid").touch()
+        self.assertIn("EasyTier did not start", self.run_boot_trigger(ok=False))
+        self.assertFalse(self.active.exists())
+        self.assert_config()
+
+    def test_boot_reports_unavailable_storage(self):
+        self.install()
+        self.unmount_policy()
+        self.data.parent.rename(self.root / "lost-storage")
+        self.assertIn("recovery input missing", self.run_boot_trigger(ok=False))
 
     def test_fresh_repeated_install_and_offline_configuration(self):
         self.install()

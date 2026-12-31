@@ -1,5 +1,6 @@
 [Unit]
 Description=Expose the persistent EasyTier boot policy to systemctl
+After=ssd1.mount
 RequiresMountsFor=/data/easytier/boot-policy
 
 [Mount]

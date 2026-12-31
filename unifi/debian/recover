@@ -1,0 +1,144 @@
+"""One boot check; the regular files in /etc survive on compatible overlays."""
+
+import fcntl
+import hashlib
+import os
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+
+DATA = Path('/data/easytier')
+PACKAGE = 'easytier-unifi:arm64'
+MOUNT = 'etc-systemd-system-easytierboot.target.wants.mount'
+SERVICE = 'easytier.service'
+READY = Path('/run/easytier-unifi-boot-ready')
+ENV = {**os.environ, 'LC_ALL': 'C'}
+
+
+class RecoveryError(Exception):
+    pass
+
+
+def run(*args, env=ENV):
+    # Never relay subprocess output: config validators and maintainer scripts may log secrets.
+    return subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace')
+
+
+def secure(path, kind, mode=None):
+    info = path.lstat()
+    if (stat.S_IFMT(info.st_mode) != kind or (info.st_uid, info.st_gid) != (0, 0) or
+            info.st_mode & 0o022 or (mode is not None and stat.S_IMODE(info.st_mode) != mode)):
+        raise RecoveryError(f'unsafe recovery path: {path.name}')
+
+
+def secure_storage():
+    alias = DATA.parent
+    target = alias
+    info = alias.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        target = Path('/') / alias.readlink()
+        if (info.st_uid, info.st_gid) != (0, 0) or target.resolve(strict=True) != target:
+            raise RecoveryError('unsafe recovery path: data')
+    for path in (target, *target.parents):
+        secure(path, stat.S_IFDIR)
+
+
+def installed_status():
+    result = run('dpkg-query', '-W', '-f=${db:Status-Status} ${db:Status-Eflag} ${db:Status-Want}\n', PACKAGE)
+    if result.returncode == 1 and not result.stdout and result.stderr.strip() == f'dpkg-query: no packages found matching {PACKAGE}':
+        return 'absent'
+    if result.returncode or result.stderr:
+        raise RecoveryError('cannot determine package status; inspect dpkg before retrying')
+    parts = result.stdout.split()
+    if len(parts) != 3 or parts[1] != 'ok':
+        raise RecoveryError('package state is not safe for automatic recovery; inspect dpkg')
+    status, _, want = parts
+    if status == 'installed' and want in ('install', 'hold'):
+        return 'installed'
+    if status in ('config-files', 'not-installed') and want in ('deinstall', 'purge', 'unknown'):
+        return 'removed'
+    raise RecoveryError('package is not fully configured; complete or repair the dpkg transaction manually')
+
+
+def validated_backup():
+    cache = DATA / 'recovery'
+    secure(cache, stat.S_IFDIR, 0o700)
+    generation = (cache / 'current').readlink()
+    if not re.fullmatch(r'generation\.[a-zA-Z0-9]{8}', str(generation)):
+        raise RecoveryError('invalid recovery generation; use a verified local DEB')
+    root = cache / generation
+    secure(root, stat.S_IFDIR, 0o700)
+    package, sums, version = (root / name for name in ('package.deb', 'SHA256SUMS', 'version'))
+    for path in (package, sums, version):
+        secure(path, stat.S_IFREG, 0o600)
+    with sums.open('rb') as handle:
+        record = handle.read(81)
+    match = re.fullmatch(rb'([0-9a-f]{64})  package\.deb\n', record)
+    if not match:
+        raise RecoveryError('invalid backup checksum record; use a verified local DEB')
+    with package.open('rb') as handle:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(chunk)
+    if digest.hexdigest().encode() != match[1]:
+        raise RecoveryError('backup checksum mismatch; use a verified local DEB')
+    expected = version.read_text().strip()
+    fields = run('dpkg-deb', '--field', package, 'Package', 'Architecture', 'Version')
+    if (not re.fullmatch(r'[0-9]+\.[0-9]+(?:\.[0-9]+)?-[1-9][0-9]*', expected) or fields.returncode or
+            sorted(fields.stdout.splitlines()) != ['Architecture: arm64', 'Package: easytier-unifi', f'Version: {expected}']):
+        raise RecoveryError('backup package identity, architecture or version mismatch; use a verified local DEB')
+    return package
+
+
+def boot():
+    secure_storage()
+    secure(DATA, stat.S_IFDIR)
+    policy = DATA / 'boot-policy'
+    if not os.path.lexists(policy):
+        return
+    secure(policy, stat.S_IFDIR, 0o700)
+    if READY.exists():
+        return
+
+    # Take the same POSIX lock as apt and dpkg. Keep it through the status
+    # query, install and activation so another package transaction cannot race.
+    with open('/var/lib/dpkg/lock-frontend', 'ab') as lock:
+        try:
+            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RecoveryError('package manager is busy; retry recovery after it finishes') from None
+        if READY.exists() or not os.path.lexists(policy):
+            return
+        status = installed_status()
+        if status == 'removed':
+            return
+        if status == 'absent':
+            vendor = run('systemctl', 'show', '-p', 'ActiveState', '--value', 'ubnt-dpkg-restore.service')
+            if vendor.stdout.strip() in ('activating', 'reloading'):
+                raise RecoveryError('UniFi package restoration is still active; retry after it finishes')
+            package = validated_backup()
+            result = run('dpkg', '--refuse-downgrade', '--install', package,
+                         env={**ENV, 'DPKG_FRONTEND_LOCKED': '1', 'EASYTIER_UNIFI_RECOVERY': '1'})
+            if result.returncode or installed_status() != 'installed':
+                raise RecoveryError('offline dpkg installation failed; inspect dpkg status and the local backup')
+
+        if run('systemctl', 'start', MOUNT).returncode:
+            raise RecoveryError('cannot mount persistent boot policy; check /data and the policy mount unit')
+        if (policy / SERVICE).is_symlink() and run('systemctl', 'start', SERVICE).returncode:
+            raise RecoveryError('EasyTier did not start; check TUN and the private config before starting it manually')
+        READY.touch()
+
+
+if __name__ == '__main__':
+    try:
+        boot()
+    except RecoveryError as exc:
+        sys.exit(f'easytier: {exc}')
+    except FileNotFoundError as exc:
+        missing = Path(exc.filename).name if exc.filename else 'required file'
+        sys.exit(f'easytier: recovery input missing ({missing}); check /data and the verified local backup')
+    except (OSError, UnicodeError):
+        sys.exit('easytier: cannot read or write recovery state; check persistent storage')

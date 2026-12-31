@@ -25,6 +25,9 @@ case "$1" in
                 esac
             fi
         fi
-        /usr/lib/easytier-unifi/recovery-cache refresh
+        if [ "${EASYTIER_UNIFI_RECOVERY:-}" != 1 ]; then
+            systemctl --root=/ enable easytier-unifi-recover.service
+            /usr/lib/easytier-unifi/recovery-cache refresh
+        fi
         ;;
 esac

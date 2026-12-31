@@ -1,7 +1,7 @@
 [Unit]
 Description=EasyTier mesh VPN
 Documentation=https://github.com/EasyTier/EasyTier
-After=network-online.target
+After=network-online.target ssd1.mount
 Wants=network-online.target
 RequiresMountsFor=/data/easytier
 

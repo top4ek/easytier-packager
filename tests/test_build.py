@@ -85,6 +85,7 @@ class BuildTests(unittest.TestCase):
             "unifi/debian/recovery-cache",
             "unifi/debian/easytierboot.target",
             "unifi/debian/etc-systemd-system-easytierboot.target.wants.mount",
+            "unifi/debian/easytier-unifi-recover.service", "unifi/debian/recover",
             "unifi/debian/postinst", "unifi/debian/prerm", "unifi/debian/postrm",
         ):
             target = self.root / path
@@ -251,6 +252,9 @@ class BuildTests(unittest.TestCase):
             "./usr/lib/easytier-unifi/recovery-cache": (self.root / "unifi/debian/recovery-cache").read_bytes(),
             **{f"./usr/lib/systemd/system/{unit}": (self.root / "unifi/debian" / unit).read_bytes()
                for unit in ("easytierboot.target", "etc-systemd-system-easytierboot.target.wants.mount")},
+            "./etc/systemd/system/easytier-unifi-recover.service": (
+                self.root / "unifi/debian/easytier-unifi-recover.service").read_bytes(),
+            "./etc/easytier-unifi/recover": (self.root / "unifi/debian/recover").read_bytes(),
             "./usr/bin/easytier-core": self.binaries["aarch64"]["core"],
             "./usr/bin/easytier-cli": self.binaries["aarch64"]["cli"],
             f"{UNIFI_DOC}/config.toml.example": self.example,
@@ -285,7 +289,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(fields["Package"], "easytier-unifi")
         self.assertEqual(fields["Version"], VERSION)
         self.assertEqual(fields["Architecture"], "arm64")
-        self.assertEqual(fields["Depends"], "systemd")
+        self.assertEqual(fields["Depends"], "systemd, python3:any")
         self.assertRegex(fields["Maintainer"], r".+ <[^ >]+@[^ >]+>")
         self.assertTrue(fields["Description"])
 

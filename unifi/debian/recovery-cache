@@ -21,6 +21,21 @@ safe_directory() {
     esac
 }
 
+safe_storage() {
+    dir=/data
+    if [ -L "$dir" ]; then
+        [ "$(stat -c '%u:%g' -- "$dir")" = 0:0 ] || return 1
+        dir=$(readlink -- "$dir") || return 1
+        case "$dir" in /*) ;; *) dir=/$dir ;; esac
+        [ "$(readlink -e -- "$dir")" = "$dir" ] || return 1
+    fi
+    while [ "$dir" != / ]; do
+        safe_directory "$dir" || return 1
+        dir=${dir%/*}
+        dir=${dir:-/}
+    done
+}
+
 prune() {
     for old in "$cache"/generation.*; do
         [ "$old" = "${stage:-}" ] || rm -rf -- "$old"
@@ -28,7 +43,7 @@ prune() {
 }
 
 prepare() {
-    safe_directory /data || fail 'mount root-controlled /data before configuring the package'
+    safe_storage || fail 'mount root-controlled /data before configuring the package'
     [ -e "$base" ] || [ -L "$base" ] || mkdir -m 0700 -- "$base"
     safe_directory "$base" || fail 'unsafe state directory'
     [ -e "$policy" ] || [ -L "$policy" ] || mkdir -m 0700 -- "$policy"
@@ -69,6 +84,7 @@ case "$1" in
             --build --root-owner-group --uniform-compression -Zgzip -z6 "$tree" "$stage/package.deb" >/dev/null
         chmod 0600 "$stage/package.deb"
         rm -rf -- "$tree"
+        dpkg-query -W -f='${Version}\n' easytier-unifi:arm64 > "$stage/version"
         (cd "$stage" && sha256sum package.deb > SHA256SUMS && sha256sum --check --status SHA256SUMS)
         sync -f "$stage"
         # The link is moved on the same filesystem; readers see one complete generation.
@@ -78,8 +94,9 @@ case "$1" in
         prune
         ;;
     remove)
-        [ -e "$base" ] || exit 0
-        safe_directory /data && safe_directory "$base" || fail 'unsafe state directory'
+        safe_storage || fail 'mount root-controlled /data before removing the package'
+        [ -e "$base" ] || [ -L "$base" ] || exit 0
+        safe_directory "$base" || fail 'unsafe state directory'
         if [ -e "$cache" ] || [ -L "$cache" ]; then
             safe_directory "$cache" || fail 'unsafe cache directory'
             rm -f -- "$cache/current"
