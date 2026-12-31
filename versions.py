@@ -28,7 +28,7 @@ def next_tag(upstream, releases, rebuild=False):
             revision = max(revision, number)
     candidate = f'{upstream}-{revision + 1}'
     if not revision or rebuild or any(
-        r['draft'] and r['tag_name'] == candidate and r.get('name') == candidate
+        r['draft'] and not r['prerelease'] and r['tag_name'] == candidate and r.get('name') == candidate
         for r in releases
     ):
         return candidate

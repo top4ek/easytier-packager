@@ -18,6 +18,8 @@ DRAFT_VISIBILITY_TIMEOUT = 60
 def _draft_id(tag, release):
     if release['tag_name'] != tag or release['draft'] is not True or release['name'] != tag:
         raise ValueError(f'Refusing to overwrite release {tag}')
+    if release.get('prerelease') is not False:
+        raise ValueError(f'Refusing to use draft {tag} for a stable release: prerelease must be false')
     draft = release['id']
     if type(draft) is not int or draft <= 0:
         raise ValueError(f'Invalid draft ID for {tag}')

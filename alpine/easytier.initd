@@ -1,0 +1,49 @@
+#!/sbin/openrc-run
+
+command=/usr/libexec/easytier/run
+command_user="easytier:easytier"
+directory=/etc/easytier
+supervisor=supervise-daemon
+respawn_delay=2
+respawn_max=3
+respawn_period=60
+capabilities="^cap_net_admin,^cap_net_raw"
+no_new_privs=yes
+umask=0077
+# Upstream output can include configuration values. Do not send it to the service logs.
+output_log=/dev/null
+error_log=/dev/null
+
+depend() {
+    need net
+}
+
+start_pre() {
+    case "$RC_SVCNAME" in
+        easytier.*) instance=${RC_SVCNAME#easytier.} ;;
+        *) instance= ;;
+    esac
+    case "$instance" in
+        ""|[!a-zA-Z0-9]*|*[!a-zA-Z0-9_-]*)
+            eerror "Use a named instance: easytier.<name>"
+            return 1
+            ;;
+    esac
+
+    config="$directory/$instance.toml"
+    if [ ! -f "$config" ] || [ -L "$config" ]; then
+        eerror "Missing configuration: create a regular file at $config"
+        return 1
+    fi
+    if [ "$(stat -c '%u:%G:%a' "$config" 2>/dev/null)" != "0:easytier:640" ]; then
+        eerror "Configuration must be owned by root:easytier with mode 0640: $config"
+        return 1
+    fi
+    if ! (cd "$directory" && su -s /bin/sh -c "exec $command $config --check-config" easytier) \
+            >/dev/null 2>&1; then
+        eerror "Invalid configuration or unreadable file: $config"
+        return 1
+    fi
+    command_args="$config"
+    pidfile="/run/$RC_SVCNAME.pid"
+}

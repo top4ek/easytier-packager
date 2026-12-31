@@ -56,7 +56,12 @@ jobs:
 
   publish:
     needs: build
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.tag != ''
+    # Keep the new format private until lifecycle, recovery and integration pass (#21).
+    if: >-
+      vars.UNIFI_DEB_RELEASES_ENABLED == 'true' &&
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main' &&
+      needs.build.outputs.tag != ''
     permissions:
       contents: write
     runs-on: ubuntu-latest
