@@ -182,12 +182,26 @@ def _tar_gz(entries: list[tuple[str, str, bytes | str | None, int]]) -> bytes:
     return buffer.getvalue()
 
 
+class _StrictTarInfo(tarfile.TarInfo):
+    @classmethod
+    def fromtarfile(cls, archive):
+        try:
+            return super().fromtarfile(archive)
+        except tarfile.EOFHeaderError:
+            if archive.fileobj.read(tarfile.BLOCKSIZE) != bytes(tarfile.BLOCKSIZE):
+                raise tarfile.ReadError("missing second zero tar end block") from None
+            raise
+        except tarfile.HeaderError as exc:
+            # TarFile.next can treat bad or missing headers after the first entry as EOF.
+            raise tarfile.ReadError(f"invalid tar header: {exc}") from exc
+
+
 def _read_tar_gz_bytes(data: bytes, label: str, error=BuildError) -> dict[str, tuple[bytes | None, int, bool, str]]:
     members: dict[str, tuple[bytes | None, int, bool, str]] = {}
     seen_paths: set[PurePosixPath] = set()
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as stream:
-            with tarfile.open(fileobj=stream, mode="r:") as archive:
+            with tarfile.open(fileobj=stream, mode="r:", tarinfo=_StrictTarInfo) as archive:
                 for info in archive:
                     path = PurePosixPath(info.name)
                     if path in seen_paths:
@@ -207,9 +221,10 @@ def _read_tar_gz_bytes(data: bytes, label: str, error=BuildError) -> dict[str, t
                         members[info.name] = (None, info.mode, False, info.linkname)
                     else:
                         raise error(f"{label}: unsupported tar entry {info.name}")
-            # Tar iteration ends before gzip necessarily validates its CRC and size.
-            while stream.read(64 * 1024):
-                pass
+            # Read through the gzip trailer, accepting only zero padding after the tar end marker.
+            while chunk := stream.read(64 * 1024):
+                if chunk.count(0) != len(chunk):
+                    raise tarfile.ReadError("non-zero data after tar end blocks")
     except (tarfile.TarError, OSError, EOFError, zlib.error) as exc:
         raise error(f"{label}: invalid gzip tar archive: {exc}") from exc
     return members
