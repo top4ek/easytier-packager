@@ -21,8 +21,8 @@ sys.path.insert(0, str(REPO))
 import build as buildmod  # noqa: E402
 from publish import publish  # noqa: E402
 
-TAG = "v2.7.2-1"
-VERSION = "2.7.2-1"
+TAG = "v2.7.2-2"
+VERSION = "2.7.2-2"
 UPSTREAM = "v2.7.2"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
@@ -33,7 +33,9 @@ TARGETS = {
 }
 
 IPK_NAMES = {f"easytier_{VERSION}_{arch}.ipk" for arch in TARGETS}
-UNIFI_NAME = f"easytier-unifi_{VERSION}_arm64.tar.gz"
+UNIFI_NAME = f"easytier-unifi_{VERSION}_arm64.deb"
+UNIFI_DOC = "./usr/share/doc/easytier-unifi"
+UNIFI_UNIT = "./lib/systemd/system/easytier.service"
 RELEASE_FILES = IPK_NAMES | {UNIFI_NAME, "SHA256SUMS", "provenance.txt"}
 
 
@@ -77,13 +79,12 @@ class BuildTests(unittest.TestCase):
             "entware/data/opt/etc/init.d/S99easytier",
             "entware/data/opt/share/easytier/service.sh",
             "entware/control/postinst", "entware/control/prerm",
-            "unifi/install.sh", "unifi/easytier.service",
+            "unifi/debian/easytier.service",
         ):
             target = self.root / path
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(REPO / path, target)
         self.write_file(self.root / "entware/data/opt/etc/easytier/config.toml.example", "stale\n")
-        self.write_file(self.root / "unifi/README.md", "# internal readme\n")
         self.binaries = {}
         self.write_upstream()
 
@@ -133,6 +134,23 @@ class BuildTests(unittest.TestCase):
                         setattr(info, field, value)
                 archive.addfile(info, io.BytesIO(data) if data is not None else None)
         return buffer.getvalue()
+
+    def replace_deb_member(self, raw, layer, change):
+        # Mutate a genuine DEB without letting dpkg-deb normalize the malformed fixture.
+        with tempfile.TemporaryDirectory(dir=self.tmp) as work:
+            package = Path(work) / "package.deb"
+            package.write_bytes(raw)
+            member = Path(work) / layer
+            member.write_bytes(change(subprocess.check_output(["ar", "p", package, layer])))
+            subprocess.run(["ar", "r", package, member], check=True)
+            return package.read_bytes()
+
+    def change_package_tar(self, raw, package, layer, change):
+        if package == UNIFI_NAME:
+            return self.replace_deb_member(raw, layer, change)
+        if layer is not None:
+            return self.replace_tar_member(raw, layer, change)
+        return change(raw)
 
     def test_incomplete_service_cannot_be_published(self):
         (self.root / "entware/data/opt/share/easytier/service.sh").unlink()
@@ -214,35 +232,50 @@ class BuildTests(unittest.TestCase):
                 self.assertFalse(name.endswith("config.toml"), name)
                 self.assertNotIn("readme", name.lower())
 
-    def test_unifi_archive_root_excludes_readme_and_injects_files(self):
+    def test_unifi_deb_contains_only_expected_payload_and_control(self):
         self.write_file(self.root / "unifi/sub/README.md", "nested readme\n")
+        self.write_file(self.root / "unifi/install.sh", "#!/bin/sh\nexit 1\n", 0o755)
+        self.write_file(self.root / "unifi/debian/config.toml", "secret = 1\n")
         out = self.build()
-        archive = out / UNIFI_NAME
-        self.assertTrue(archive.read_bytes().startswith(b"\x1f\x8b"))
-        entries = self.read_tar(archive.read_bytes())
-        files = {name: value for name, value in entries.items() if not value[0].isdir()}
-        self.assertEqual(set(files), {
-            "install.sh",
-            "easytier.service",
-            "config.toml.example",
-            "bin/easytier-core",
-            "bin/easytier-cli",
-            "licenses/EasyTier-LICENSE",
-            "licenses/GPL-3.0",
-            "licenses/NOTICE",
-            "licenses/PACKAGER-LICENSE",
-            "licenses/provenance.txt",
-        })
-        self.assertEqual(files["install.sh"][0].mode & 0o777, 0o755)
-        self.assertEqual(files["easytier.service"][0].mode & 0o777, 0o644)
-        self.assertEqual(files["bin/easytier-core"][1], self.binaries["aarch64"]["core"])
-        self.assertEqual(files["bin/easytier-cli"][1], self.binaries["aarch64"]["cli"])
-        self.assertEqual(files["bin/easytier-core"][0].mode & 0o777, 0o755)
-        self.assertEqual(files["config.toml.example"][1], self.example)
-        self.assertEqual(files["licenses/provenance.txt"][1], (out / "provenance.txt").read_bytes())
-        for name in entries:
-            self.assertNotIn("readme", name.lower())
-            self.assertFalse(name.endswith("config.toml"), name)
+        package = out / UNIFI_NAME
+        data_tar = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", package])
+        expected = {
+            UNIFI_UNIT: (self.root / "unifi/debian/easytier.service").read_bytes(),
+            "./usr/bin/easytier-core": self.binaries["aarch64"]["core"],
+            "./usr/bin/easytier-cli": self.binaries["aarch64"]["cli"],
+            f"{UNIFI_DOC}/config.toml.example": self.example,
+            f"{UNIFI_DOC}/EasyTier-LICENSE": (self.root / "licenses/EasyTier-LICENSE").read_bytes(),
+            f"{UNIFI_DOC}/GPL-3.0": (self.root / "licenses/GPL-3.0").read_bytes(),
+            f"{UNIFI_DOC}/NOTICE": (self.root / "licenses/NOTICE").read_bytes(),
+            f"{UNIFI_DOC}/PACKAGER-LICENSE": (self.root / "LICENSE").read_bytes(),
+            f"{UNIFI_DOC}/provenance.txt": (out / "provenance.txt").read_bytes(),
+        }
+        with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:") as archive:
+            files = {}
+            for entry in archive:
+                self.assertEqual((entry.uid, entry.gid), (0, 0), entry.name)
+                mode = 0o755 if entry.isdir() or entry.name.startswith("./usr/bin/") else 0o644
+                self.assertEqual(entry.mode, mode, entry.name)
+                if not entry.isdir():
+                    self.assertTrue(entry.isfile(), entry.name)
+                    files[entry.name] = archive.extractfile(entry).read()
+            self.assertEqual(files, expected)
+        control = self.tmp / "control"
+        subprocess.run(["dpkg-deb", "-e", package, control], check=True)
+        self.assertEqual({p.name for p in control.iterdir()}, {"control"})
+        fields = dict(line.split(": ", 1) for line in (control / "control").read_text().splitlines())
+        self.assertEqual(fields["Package"], "easytier-unifi")
+        self.assertEqual(fields["Version"], VERSION)
+        self.assertEqual(fields["Architecture"], "arm64")
+        self.assertEqual(fields["Depends"], "systemd")
+        self.assertRegex(fields["Maintainer"], r".+ <[^ >]+@[^ >]+>")
+        self.assertTrue(fields["Description"])
+
+    def test_missing_debian_unit_cannot_publish(self):
+        (self.root / "unifi/debian/easytier.service").unlink()
+        with self.assertRaisesRegex(buildmod.BuildError, "missing regular service unit"):
+            self.build()
+        self.assertFalse(self.dist.exists())
 
     def test_rejects_elf_target_mismatch(self):
         self.write_upstream(override={"mipsel": {"core": make_elf(64, 1, 183, b"wrong")}})
@@ -286,32 +319,31 @@ class BuildTests(unittest.TestCase):
                     self.build()
                 self.assertFalse(self.dist.exists())
 
-    def test_rejects_live_config_in_platform_sources(self):
+    def test_rejects_live_config_in_entware_sources(self):
         self.write_file(self.root / "entware/data/opt/etc/easytier/config.toml", "secret = 1\n")
         with self.assertRaisesRegex(buildmod.BuildError, "config.toml"):
             self.build()
-        (self.root / "entware/data/opt/etc/easytier/config.toml").unlink()
-        self.write_file(self.root / "unifi/config.toml", "secret = 1\n")
-        with self.assertRaisesRegex(buildmod.BuildError, "config.toml"):
-            self.build()
 
-    def test_rejects_platform_readme_only_as_excluded_not_control(self):
+    def test_excludes_entware_platform_readme(self):
         self.write_file(self.root / "entware/data/opt/README.md", "docs\n")
-        self.write_file(self.root / "unifi/README.txt", "docs\n")
         out = self.build()
         ipk = out / f"easytier_{VERSION}_mipsel-3.4.ipk"
         with tarfile.open(ipk, "r:gz") as outer:
             data = self.read_tar(outer.extractfile("./data.tar.gz").read())
         self.assertNotIn("./opt/README.md", data)
-        entries = self.read_tar((out / UNIFI_NAME).read_bytes())
-        self.assertNotIn("README.txt", entries)
 
     def test_verify_rejects_missing_extra_tampered_and_wrong_tag(self):
         out = self.build()
         buildmod.verify(out, TAG)
 
         with self.assertRaises(buildmod.VerificationError):
-            buildmod.verify(out, "v2.7.2-2")
+            buildmod.verify(out, "v2.7.2-3")
+
+        legacy = out / f"easytier-unifi_{VERSION}_arm64.tar.gz"
+        legacy.write_bytes(b"old format")
+        with self.assertRaisesRegex(buildmod.VerificationError, "unexpected"):
+            buildmod.verify(out, TAG)
+        legacy.unlink()
 
         extra = out / "unexpected.txt"
         extra.write_text("extra\n")
@@ -327,7 +359,7 @@ class BuildTests(unittest.TestCase):
         package.write_bytes(original)
 
         provenance = out / "provenance.txt"
-        provenance.write_text("tag=v2.7.2-1\nversion=2.7.2-1\nupstream_tag=v2.7.2\n")
+        provenance.write_text(f"tag={TAG}\nversion={VERSION}\nupstream_tag={UPSTREAM}\n")
         # Recompute the sum for the tampered provenance; structural checks still fail.
         lines = []
         for line in (out / "SHA256SUMS").read_text().splitlines():
@@ -341,19 +373,25 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(buildmod.VerificationError):
             buildmod.verify(out, TAG)
 
+    def test_verify_rejects_tarball_renamed_to_deb_even_with_matching_checksum(self):
+        out = self.build()
+        archive = (out / f"easytier_{VERSION}_aarch64-3.10.ipk").read_bytes()
+        package = out / UNIFI_NAME
+        sums = out / "SHA256SUMS"
+        sums.write_text(sums.read_text().replace(sha256(package.read_bytes()), sha256(archive)))
+        package.write_bytes(archive)
+        with self.assertRaisesRegex(buildmod.VerificationError, "dpkg-deb --ctrl-tarfile"):
+            buildmod.verify(out, TAG)
+
     def test_verify_rejects_duplicate_tar_members_even_with_valid_checksums(self):
         out = self.build()
         ipk_name = f"easytier_{VERSION}_mips-3.4.ipk"
         sums = out / "SHA256SUMS"
         original_sums = sums.read_text().splitlines()
 
-        def append_duplicate(raw, member, alias, layer):
+        def append_duplicate(raw, member, alias):
             entries = self.read_tar(raw)
-            if layer:
-                info, payload = entries[layer]
-                entries[layer] = (info, append_duplicate(payload, member, alias, None))
-            else:
-                entries[alias] = entries[member]
+            entries[alias] = entries[member]
             buffer = io.BytesIO()
             with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
                 for name, (info, payload) in entries.items():
@@ -362,7 +400,7 @@ class BuildTests(unittest.TestCase):
                     if payload is not None:
                         info.size = len(payload)
                     archive.addfile(info, io.BytesIO(payload) if payload is not None else None)
-                    if layer is None and name == member == alias:
+                    if name == member == alias:
                         archive.addfile(info, io.BytesIO(payload))
             return buffer.getvalue()
 
@@ -371,12 +409,14 @@ class BuildTests(unittest.TestCase):
             (ipk_name, "./control.tar.gz", "./control", "./control"),
             (ipk_name, "./data.tar.gz", "./opt/etc/easytier/config.toml.example",
              "opt/etc/easytier/config.toml.example"),
-            (UNIFI_NAME, None, "config.toml.example", "config.toml.example"),
+            (UNIFI_NAME, "data.tar.gz", f"{UNIFI_DOC}/config.toml.example",
+             f"{UNIFI_DOC}/config.toml.example"),
         ):
             with self.subTest(package=package, layer=layer):
                 path = out / package
                 original = path.read_bytes()
-                mutated = append_duplicate(original, member, alias, layer)
+                mutated = self.change_package_tar(
+                    original, package, layer, lambda raw: append_duplicate(raw, member, alias))
                 path.write_bytes(mutated)
                 sums.write_text("\n".join(
                     f"{sha256(mutated)}  {package}" if line.split("  ", 1)[1] == package else line
@@ -402,6 +442,8 @@ class BuildTests(unittest.TestCase):
                 for info, payload in self.read_tar(raw).values():
                     archive.addfile(info, io.BytesIO(payload) if payload is not None else None)
                 info = tarfile.TarInfo(name)
+                if package == UNIFI_NAME:
+                    info.uname = info.gname = "root"
                 if is_dir:
                     info.type = tarfile.DIRTYPE
                     archive.addfile(info)
@@ -415,22 +457,20 @@ class BuildTests(unittest.TestCase):
             (ipk_name, "./control.tar.gz", "./notes.txt", False),
             (ipk_name, "./data.tar.gz", "./opt/share/easytier/notes.txt", False),
             (ipk_name, "./data.tar.gz", "./opt/share/easytier-extra", True),
-            (UNIFI_NAME, None, "notes.txt", False),
-            (UNIFI_NAME, None, "extras", True),
+            (UNIFI_NAME, "control.tar.gz", "./postinst", False),
+            (UNIFI_NAME, "data.tar.gz", "./extras", True),
+            (UNIFI_NAME, "data.tar.gz", "./data/easytier/config.toml", False),
         ):
             with self.subTest(package=package, layer=layer, name=name):
                 path = out / package
                 original = path.read_bytes()
-                if layer is None:
-                    changed = append_entry(original, name, is_dir)
-                else:
-                    changed = self.replace_tar_member(
-                        original, layer, lambda raw: append_entry(raw, name, is_dir))
+                changed = self.change_package_tar(original, package, layer,
+                                                  lambda raw: append_entry(raw, name, is_dir))
                 path.write_bytes(changed)
                 sums.write_text(original_sums.replace(
                     f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
                 try:
-                    with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                    with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
                         with self.assertRaisesRegex(buildmod.VerificationError, "unexpected archive entry") as error:
                             publish(TAG)
                     self.assertIn(name, str(error.exception))
@@ -457,27 +497,24 @@ class BuildTests(unittest.TestCase):
             (ipk_name, "./data.tar.gz", "./opt/etc/init.d/S99easytier", 0o777, "0755"),
             (ipk_name, "./data.tar.gz", "./opt/share/easytier/service.sh", 0o775, "0755"),
             (ipk_name, "./data.tar.gz", "./opt/etc/easytier/config.toml.example", 0o600, "0644"),
-            (UNIFI_NAME, None, "install.sh", 0o4777, "0755"),
-            (UNIFI_NAME, None, "bin/easytier-core", 0o644, "0755"),
-            (UNIFI_NAME, None, "bin/easytier-cli", 0o644, "0755"),
-            (UNIFI_NAME, None, "licenses", 0o644, "0755"),
-            (UNIFI_NAME, None, "licenses/NOTICE", 0o755, "0644"),
-            (UNIFI_NAME, None, "licenses/provenance.txt", 0o666, "0644"),
-            (UNIFI_NAME, None, "easytier.service", 0o666, "0644"),
+            (UNIFI_NAME, "control.tar.gz", "./control", 0o4777, "0644"),
+            (UNIFI_NAME, "data.tar.gz", "./usr/bin/easytier-core", 0o644, "0755"),
+            (UNIFI_NAME, "data.tar.gz", "./usr/bin/easytier-cli", 0o644, "0755"),
+            (UNIFI_NAME, "data.tar.gz", UNIFI_DOC, 0o644, "0755"),
+            (UNIFI_NAME, "data.tar.gz", f"{UNIFI_DOC}/NOTICE", 0o755, "0644"),
+            (UNIFI_NAME, "data.tar.gz", f"{UNIFI_DOC}/provenance.txt", 0o666, "0644"),
+            (UNIFI_NAME, "data.tar.gz", UNIFI_UNIT, 0o666, "0644"),
         ):
             with self.subTest(package=package, member=member, mode=oct(mode)):
                 path = out / package
                 original = path.read_bytes()
-                if layer is None:
-                    changed = self.replace_tar_member(original, member, mode=mode)
-                else:
-                    changed = self.replace_tar_member(
-                        original, layer, lambda raw: self.replace_tar_member(raw, member, mode=mode))
+                changed = self.change_package_tar(original, package, layer,
+                                                  lambda raw: self.replace_tar_member(raw, member, mode=mode))
                 path.write_bytes(changed)
                 sums.write_text(original_sums.replace(
                     f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
                 try:
-                    with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                    with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
                         with self.assertRaisesRegex(buildmod.VerificationError, f"expected mode {expected}") as error:
                             publish(TAG)
                     self.assertIn(member, str(error.exception))
@@ -497,23 +534,20 @@ class BuildTests(unittest.TestCase):
             (ipk_name, None, "./debian-binary"),
             (ipk_name, "./control.tar.gz", "./postinst"),
             (ipk_name, "./data.tar.gz", "./opt/bin"),
-            (UNIFI_NAME, None, "easytier.service"),
+            (UNIFI_NAME, "data.tar.gz", UNIFI_UNIT),
         ):
             path = out / package
             original = path.read_bytes()
             for field, value in (("uid", 1000), ("gid", 1000), ("uname", "builder"), ("gname", "builder")):
                 with self.subTest(package=package, layer=layer, member=member, field=field):
-                    metadata = {field: value}
-                    if layer is None:
-                        changed = self.replace_tar_member(original, member, **metadata)
-                    else:
-                        changed = self.replace_tar_member(
-                            original, layer, lambda raw: self.replace_tar_member(raw, member, **metadata))
+                    changed = self.change_package_tar(
+                        original, package, layer,
+                        lambda raw: self.replace_tar_member(raw, member, **{field: value}))
                     path.write_bytes(changed)
                     sums.write_text(original_sums.replace(
                         f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
                     try:
-                        with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                        with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
                             with self.assertRaisesRegex(buildmod.VerificationError, "unexpected tar ownership") as error:
                                 publish(TAG)
                         self.assertIn(member, str(error.exception))
@@ -536,22 +570,24 @@ class BuildTests(unittest.TestCase):
             (ipk_name, None),
             (ipk_name, "./control.tar.gz"),
             (ipk_name, "./data.tar.gz"),
-            (UNIFI_NAME, None),
+            (UNIFI_NAME, "data.tar.gz"),
         ):
             path = out / package
             original = path.read_bytes()
-            label = f"{package}:{layer.removeprefix('./').removesuffix('.tar.gz')}" if layer else package
+            label = f"{package}:{layer.removeprefix('./').removesuffix('.tar.gz')}" if layer and package != UNIFI_NAME else package
+            error_fragment = "dpkg-deb --fsys-tarfile failed" if package == UNIFI_NAME else "invalid gzip tar archive"
             for damage, mutate in (("bad CRC", corrupt_crc), ("missing trailer", lambda raw: raw[:-8])):
                 with self.subTest(package=package, layer=layer, damage=damage):
-                    changed = self.replace_tar_member(original, layer, mutate) if layer else mutate(original)
+                    changed = self.change_package_tar(original, package, layer, mutate)
                     path.write_bytes(changed)
                     sums.write_text(original_sums.replace(
                         f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
                     try:
-                        with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
-                            with self.assertRaisesRegex(buildmod.VerificationError, "invalid gzip tar archive") as error:
+                        with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
+                            with self.assertRaisesRegex(buildmod.VerificationError, error_fragment) as error:
                                 publish(TAG)
-                        self.assertTrue(str(error.exception).startswith(f"{label}:"))
+                        if package != UNIFI_NAME:
+                            self.assertTrue(str(error.exception).startswith(f"{label}:"))
                     finally:
                         path.write_bytes(original)
                         sums.write_text(original_sums)
@@ -576,7 +612,7 @@ class BuildTests(unittest.TestCase):
             (ipk_name, None, ipk_name),
             (ipk_name, "./control.tar.gz", f"{ipk_name}:control"),
             (ipk_name, "./data.tar.gz", f"{ipk_name}:data"),
-            (UNIFI_NAME, None, UNIFI_NAME),
+            (UNIFI_NAME, "data.tar.gz", UNIFI_NAME),
         ):
             path = out / package
             original = path.read_bytes()
@@ -588,15 +624,12 @@ class BuildTests(unittest.TestCase):
                 (zero_block * 3 + b"X", "non-zero data after tar end blocks"),
             ):
                 with self.subTest(package=package, layer=layer, message=message, size=len(ending)):
-                    if layer:
-                        changed = self.replace_tar_member(original, layer, lambda raw: mutate(raw, ending))
-                    else:
-                        changed = mutate(original, ending)
+                    changed = self.change_package_tar(original, package, layer, lambda raw: mutate(raw, ending))
                     path.write_bytes(changed)
                     sums.write_text(original_sums.replace(
                         f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
                     try:
-                        with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                        with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
                             with self.assertRaisesRegex(buildmod.VerificationError, message) as error:
                                 publish(TAG)
                         self.assertTrue(str(error.exception).startswith(f"{label}:"))
@@ -644,12 +677,10 @@ class BuildTests(unittest.TestCase):
                 changed = original + key + b"=" + value + b"\n"
                 provenance.write_bytes(changed)
                 for name, raw in packages.items():
-                    if name == UNIFI_NAME:
-                        raw = self.replace_tar_member(raw, "licenses/provenance.txt", lambda _: changed)
-                    else:
-                        raw = self.replace_tar_member(
-                            raw, "./data.tar.gz", lambda data: self.replace_tar_member(
-                                data, "./opt/share/licenses/easytier/provenance.txt", lambda _: changed))
+                    layer, path = ("data.tar.gz", f"{UNIFI_DOC}/provenance.txt") if name == UNIFI_NAME else (
+                        "./data.tar.gz", "./opt/share/licenses/easytier/provenance.txt")
+                    raw = self.change_package_tar(raw, name, layer, lambda data: self.replace_tar_member(
+                        data, path, lambda _: changed))
                     (out / name).write_bytes(raw)
                 (out / "SHA256SUMS").write_text("".join(
                     f"{sha256((out / name).read_bytes())}  {name}\n"
@@ -736,12 +767,10 @@ class BuildTests(unittest.TestCase):
             original = path.read_bytes()
             for license_name in ("EasyTier-LICENSE", "GPL-3.0", "NOTICE", "PACKAGER-LICENSE"):
                 with self.subTest(package=package, license=license_name):
-                    if package == UNIFI_NAME:
-                        changed = self.replace_tar_member(original, f"licenses/{license_name}", previous_revision)
-                    else:
-                        changed = self.replace_tar_member(
-                            original, "./data.tar.gz", lambda data: self.replace_tar_member(
-                                data, f"./opt/share/licenses/easytier/{license_name}", previous_revision))
+                    layer, prefix = ("data.tar.gz", UNIFI_DOC) if package == UNIFI_NAME else (
+                        "./data.tar.gz", "./opt/share/licenses/easytier")
+                    changed = self.change_package_tar(original, package, layer, lambda data: self.replace_tar_member(
+                        data, f"{prefix}/{license_name}", previous_revision))
                     path.write_bytes(changed)
                     sums.write_text("\n".join(
                         f"{sha256(changed)}  {package}" if line.split("  ", 1)[1] == package else line
@@ -802,12 +831,10 @@ class BuildTests(unittest.TestCase):
             with self.subTest(package=package):
                 path = out / package
                 original = path.read_bytes()
-                if package == UNIFI_NAME:
-                    changed = self.replace_tar_member(original, "config.toml.example", different_example)
-                else:
-                    changed = self.replace_tar_member(
-                        original, "./data.tar.gz", lambda data: self.replace_tar_member(
-                            data, "./opt/etc/easytier/config.toml.example", different_example))
+                layer, path_name = ("data.tar.gz", f"{UNIFI_DOC}/config.toml.example") if package == UNIFI_NAME else (
+                    "./data.tar.gz", "./opt/etc/easytier/config.toml.example")
+                changed = self.change_package_tar(original, package, layer, lambda data: self.replace_tar_member(
+                    data, path_name, different_example))
                 path.write_bytes(changed)
                 sums.write_text(original_sums.replace(
                     f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
@@ -836,7 +863,9 @@ class BuildTests(unittest.TestCase):
                     path.read_bytes(), "./data.tar.gz", lambda data: self.replace_tar_member(
                         data, "./opt/etc/easytier/config.toml.example", different_example)))
             elif package == UNIFI_NAME:
-                path.write_bytes(self.replace_tar_member(path.read_bytes(), "config.toml.example", different_example))
+                path.write_bytes(self.replace_deb_member(
+                    path.read_bytes(), "data.tar.gz", lambda data: self.replace_tar_member(
+                        data, f"{UNIFI_DOC}/config.toml.example", different_example)))
             updated_sums.append(f"{sha256(path.read_bytes())}  {package}")
         sums.write_text("\n".join(updated_sums) + "\n")
 
@@ -860,17 +889,15 @@ class BuildTests(unittest.TestCase):
                 with self.subTest(package=package, tool=tool):
                     path = out / package
                     original = path.read_bytes()
-                    if package == UNIFI_NAME:
-                        changed = self.replace_tar_member(original, f"bin/{tool}", different_binary)
-                    else:
-                        changed = self.replace_tar_member(
-                            original, "./data.tar.gz", lambda data: self.replace_tar_member(
-                                data, f"./opt/bin/{tool}", different_binary))
+                    layer, prefix = ("data.tar.gz", "./usr/bin") if package == UNIFI_NAME else (
+                        "./data.tar.gz", "./opt/bin")
+                    changed = self.change_package_tar(original, package, layer, lambda data: self.replace_tar_member(
+                        data, f"{prefix}/{tool}", different_binary))
                     path.write_bytes(changed)
                     sums.write_text(original_sums.replace(
                         f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
                     try:
-                        with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                        with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
                             with self.assertRaisesRegex(buildmod.VerificationError, f"{tool} differs"):
                                 publish(TAG)
                     finally:
@@ -915,25 +942,21 @@ class BuildTests(unittest.TestCase):
             (ipk_name, "./control.tar.gz", "./prerm"),
             (ipk_name, "./data.tar.gz", "./opt/etc/init.d/S99easytier"),
             (ipk_name, "./data.tar.gz", "./opt/share/easytier/service.sh"),
-            (UNIFI_NAME, None, "install.sh"),
-            (UNIFI_NAME, None, "easytier.service"),
+            (UNIFI_NAME, "data.tar.gz", UNIFI_UNIT),
         ):
             with self.subTest(package=package, member=member):
                 path = out / package
                 original = path.read_bytes()
-                if layer is None:
-                    changed = self.replace_tar_member(original, member, change_bytes)
-                else:
-                    changed = self.replace_tar_member(
-                        original, layer, lambda raw: self.replace_tar_member(raw, member, change_bytes))
+                changed = self.change_package_tar(original, package, layer, lambda data: self.replace_tar_member(
+                    data, member, change_bytes))
                 path.write_bytes(changed)
                 sums.write_text(original_sums.replace(
                     f"{sha256(original)}  {package}", f"{sha256(changed)}  {package}"))
                 try:
-                    with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+                    with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
                         with self.assertRaisesRegex(buildmod.VerificationError, "differs from source") as error:
                             publish(TAG)
-                    self.assertIn(member, str(error.exception))
+                    self.assertIn(member.removeprefix("./"), str(error.exception))
                 finally:
                     path.write_bytes(original)
                     sums.write_text(original_sums)
@@ -945,7 +968,7 @@ class BuildTests(unittest.TestCase):
             self.assertEqual((first / name).read_bytes(), (second / name).read_bytes(), name)
 
     def test_invalid_tag_rejected(self):
-        for tag in ("2.7.2-1", "v2.7.2", "v2.7-1", "v2.7.2-0", "v2.7.2-1-extra"):
+        for tag in ("2.7.2-2", "v2.7.2", "v2.7-2", "v2.7.2-0", "v2.7.2-2-extra"):
             with self.subTest(tag=tag), self.assertRaises(buildmod.BuildError):
                 self.build(tag=tag)
 
@@ -968,7 +991,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(list(target.iterdir()), [])
 
     def test_cli_builds_to_requested_dist(self):
-        self.write_file(self.root / "unifi/easytier.service", "[Unit]\nDescription=Custom fixture\n")
+        self.write_file(self.root / "unifi/debian/easytier.service", "[Unit]\nDescription=Custom fixture\n")
         cli_dist = self.tmp / "cli-dist"
         result = subprocess.run(
             [
