@@ -700,6 +700,11 @@ def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
     if unexpected:
         raise VerificationError(f"unexpected provenance fields: {sorted(unexpected)!r}")
 
+    license_sources = _read_source_files(root, tuple(_LICENSE_INPUTS.values()))
+    for name, path in _LICENSE_INPUTS.items():
+        if values[f"license.{name}"] != f"sha256:{_sha256(license_sources[path])}":
+            raise VerificationError(f"license digest differs from source: {name}")
+
     control_sources = _read_source_files(root / "entware/control", ("./postinst", "./prerm"))
     entware_sources = _read_source_files(root / "entware/data", (
         "./opt/etc/init.d/S99easytier", "./opt/share/easytier/service.sh",
