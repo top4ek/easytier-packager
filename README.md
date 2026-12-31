@@ -20,8 +20,8 @@ Both targets require TUN support in the firmware.
 Save a backup and retain local access before upgrading a remote gateway.
 UniFi firmware upgrades may require `sh ./install.sh repair` or reinstallation.
 
-For Alpine Linux x86_64 or aarch64, see the [standalone APK build and offline installation guide](alpine/README.md).
-The APK is not part of the router release download set.
+For Alpine Linux 3.24 with OpenRC (x86_64 or aarch64), see the [Alpine APK release and offline installation guide](alpine/README.md).
+Alpine APKs use a separate, operator-approved release and are not part of the scheduled router release download set.
 
 ## Release automation
 

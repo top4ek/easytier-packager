@@ -127,21 +127,27 @@ def build(tag: str, *, dist: Path, upstream: Path | None = None, arch: str = "x8
     return dist
 
 
+def _verify_candidate(directory: Path, tag: str, arch: str) -> dict[str, str]:
+    upstream_tag, version = router.parse_tag(tag)
+    apk_version = _apk_version(version)
+    router._verify_artifact_set(directory, {_package_name(apk_version, arch)})
+    return router._verify_provenance((directory / "provenance.txt").read_bytes(), tag=tag,
+                                     version=apk_version, upstream_tag=upstream_tag, arches=(arch,))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag", help="packager tag (for example v2.7.2-1)")
     parser.add_argument("--arch", choices=_ELF_MACHINES, default="x86_64", help="target architecture (default: x86_64)")
     parser.add_argument("--dist", type=Path, required=True, help="output or extracted artifact directory")
     parser.add_argument("--upstream", type=Path, help="trusted local upstream assets and commit for an offline build")
-    parser.add_argument("--verify", action="store_true", help="check the exact artifact filenames and SHA256SUMS offline")
+    parser.add_argument("--verify", action="store_true", help="check the exact filenames, checksums and provenance offline")
     args = parser.parse_args()
     if args.verify and args.upstream is not None:
         parser.error("--upstream cannot be used with --verify")
     try:
         if args.verify:
-            _, version = router.parse_tag(args.tag)
-            name = _package_name(_apk_version(version), args.arch)
-            router._verify_artifact_set(args.dist, {name})
+            _verify_candidate(args.dist, args.tag, args.arch)
         else:
             print(build(args.tag, dist=args.dist, upstream=args.upstream, arch=args.arch))
     except (router.BuildError, router.VerificationError, OSError, UnicodeError) as exc:

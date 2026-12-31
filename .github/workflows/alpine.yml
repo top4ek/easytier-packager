@@ -42,7 +42,7 @@ jobs:
           ALPINE_ARCH: ${{ matrix.arch }}
         run: |
           python3 -c 'from pathlib import Path; import os, build; build.download_upstream("v2.7.2", Path("alpine-test-upstream"), arches=(os.environ["ALPINE_ARCH"],))'
-      - name: Test offline APK lifecycle on Alpine 3.24
+      - name: Test trusted offline APK lifecycle on Alpine 3.24
         run: |
           docker build --tag easytier-alpine-test - <<'DOCKERFILE'
           FROM alpine:3.24
@@ -63,52 +63,12 @@ jobs:
               printf "auto lo\niface lo inet loopback\n" >/etc/network/interfaces
               exec python3 -m unittest discover -s tests -p test_alpine.py -v
             '
-      - name: Test offline APK installation and upgrade with a trusted key
+      - name: Verify the unsigned candidate
         env:
           ALPINE_ARCH: ${{ matrix.arch }}
         run: |
-          docker run --rm --network none \
-            -v "$PWD:/repo:ro" \
-            -v "$RUNNER_TEMP/alpine-output/candidate:/candidate:ro" \
-            -e ALPINE_ARCH -e EASYTIER_ALPINE_REVISION \
-            -e PYTHONDONTWRITEBYTECODE=1 easytier-alpine-test sh -ec '
-              python3 /repo/alpine.py "v2.7.2-$EASYTIER_ALPINE_REVISION" \
-                --arch "$ALPINE_ARCH" --dist /candidate --verify
-              candidate="/candidate/easytier-2.7.2-r$EASYTIER_ALPINE_REVISION-$ALPINE_ARCH.apk"
-              cp "$candidate" /tmp/easytier.apk
-              umask 077
-              openssl genpkey -algorithm RSA -out /tmp/ci-signing-key.pem
-              apk adbsign --allow-untrusted --sign-key /tmp/ci-signing-key.pem /tmp/easytier.apk
-              if apk --network=no add /tmp/easytier.apk >/tmp/untrusted.log 2>&1; then
-                echo "APK installation unexpectedly succeeded without the public key" >&2
-                exit 1
-              fi
-              cat /tmp/untrusted.log
-              grep -q UNTRUSTED /tmp/untrusted.log
-              openssl pkey -in /tmp/ci-signing-key.pem -pubout -out /etc/apk/keys/ci-signing-key.pub
-              apk --network=no verify /tmp/easytier.apk
-              apk --network=no add /tmp/easytier.apk
-              easytier-core --version
-              easytier-cli --version
-              apk --network=no del easytier
-
-              python3 /repo/alpine.py v2.7.2-1 --arch "$ALPINE_ARCH" \
-                --upstream /repo/alpine-test-upstream --dist /tmp/r1
-              baseline="/tmp/r1/easytier-2.7.2-r1-$ALPINE_ARCH.apk"
-              apk adbsign --allow-untrusted --sign-key /tmp/ci-signing-key.pem "$baseline"
-              apk --network=no add "$baseline"
-              apk info --exists easytier=2.7.2-r1
-
-              if apk --network=no add "$candidate" >/tmp/unsigned-upgrade.log 2>&1; then
-                echo "APK upgrade unexpectedly succeeded with an unsigned candidate" >&2
-                exit 1
-              fi
-              cat /tmp/unsigned-upgrade.log
-              grep -q UNTRUSTED /tmp/unsigned-upgrade.log
-              apk info --exists easytier=2.7.2-r1
-              apk --network=no add /tmp/easytier.apk
-              apk info --exists "easytier=2.7.2-r$EASYTIER_ALPINE_REVISION"
-            '
+          python3 alpine.py "v2.7.2-$EASYTIER_ALPINE_REVISION" \
+            --arch "$ALPINE_ARCH" --dist "$RUNNER_TEMP/alpine-output/candidate" --verify
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: easytier-alpine-${{ matrix.arch }}
@@ -116,3 +76,38 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+  release-set:
+    needs: alpine
+    runs-on: ubuntu-latest
+    env:
+      EASYTIER_ALPINE_REVISION: ${{ github.event_name == 'pull_request' && '2' || inputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: easytier-alpine-*
+          path: ${{ runner.temp }}/alpine-candidates
+      - name: Rehearse preparation of the signed release set
+        run: |
+          docker build --tag easytier-alpine-release - <<'DOCKERFILE'
+          FROM alpine:3.24
+          RUN apk add --no-cache python3 openssl
+          DOCKERFILE
+          docker run --rm --network none \
+            -v "$PWD:/repo:ro" \
+            -v "$RUNNER_TEMP/alpine-candidates:/candidates:ro" \
+            -e EASYTIER_ALPINE_REVISION -e PYTHONDONTWRITEBYTECODE=1 \
+            easytier-alpine-release sh -ec '
+              umask 077
+              openssl genpkey -quiet -algorithm RSA -out /tmp/ci-signing-key.pem
+              python3 /repo/alpine_release.py "v2.7.2-$EASYTIER_ALPINE_REVISION" \
+                --candidates /candidates --sign-key /tmp/ci-signing-key.pem --dist /tmp/release
+              cd /tmp/release
+              sha256sum -c SHA256SUMS
+              apk --network=no --keys-dir /tmp/release verify \
+                "easytier-2.7.2-r$EASYTIER_ALPINE_REVISION-x86_64.apk" \
+                "easytier-2.7.2-r$EASYTIER_ALPINE_REVISION-aarch64.apk"
+            '
