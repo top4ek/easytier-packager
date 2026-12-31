@@ -72,11 +72,10 @@ jobs:
             -v "$RUNNER_TEMP/alpine-output/candidate:/candidate:ro" \
             -e ALPINE_ARCH -e EASYTIER_ALPINE_REVISION \
             -e PYTHONDONTWRITEBYTECODE=1 easytier-alpine-test sh -ec '
-              cd /candidate
-              sha256sum -c SHA256SUMS
-              set -- ./*.apk
-              test "$#" -eq 1
-              cp "$1" /tmp/easytier.apk
+              python3 /repo/alpine.py "v2.7.2-$EASYTIER_ALPINE_REVISION" \
+                --arch "$ALPINE_ARCH" --dist /candidate --verify
+              candidate="/candidate/easytier-2.7.2-r$EASYTIER_ALPINE_REVISION-$ALPINE_ARCH.apk"
+              cp "$candidate" /tmp/easytier.apk
               umask 077
               openssl genpkey -algorithm RSA -out /tmp/ci-signing-key.pem
               apk adbsign --allow-untrusted --sign-key /tmp/ci-signing-key.pem /tmp/easytier.apk
@@ -100,7 +99,7 @@ jobs:
               apk --network=no add "$baseline"
               apk info --exists easytier=2.7.2-r1
 
-              if apk --network=no add "$1" >/tmp/unsigned-upgrade.log 2>&1; then
+              if apk --network=no add "$candidate" >/tmp/unsigned-upgrade.log 2>&1; then
                 echo "APK upgrade unexpectedly succeeded with an unsigned candidate" >&2
                 exit 1
               fi
