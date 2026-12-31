@@ -625,15 +625,9 @@ def _verify_source_files(members: dict[str, tuple[bytes | None, int, bool, str]]
             raise VerificationError(f"{label}: {path} differs from source")
 
 
-def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
-    try:
-        upstream_tag, version = parse_tag(tag)
-    except BuildError as exc:
-        raise VerificationError(str(exc)) from exc
-    directory = Path(directory)
+def _verify_artifact_set(directory: Path, names: set[str]) -> None:
     if not directory.is_dir():
         raise VerificationError(f"release directory does not exist: {directory}")
-    names, ipk_names, unifi_name = package_names(tag)
     expected = names | {"SHA256SUMS", "provenance.txt"}
     actual = {entry.name for entry in directory.iterdir()}
     if actual != expected:
@@ -666,6 +660,16 @@ def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
         actual_digest = _sha256_file(directory / name)
         if actual_digest != digest:
             raise VerificationError(f"SHA-256 mismatch for {name}")
+
+
+def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
+    try:
+        upstream_tag, version = parse_tag(tag)
+    except BuildError as exc:
+        raise VerificationError(str(exc)) from exc
+    directory = Path(directory)
+    names, ipk_names, unifi_name = package_names(tag)
+    _verify_artifact_set(directory, names)
 
     provenance_bytes = (directory / "provenance.txt").read_bytes()
     try:

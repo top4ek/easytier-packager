@@ -60,12 +60,20 @@ def _write_payload(payload: Path, files: dict[str, tuple[bytes, int]]) -> None:
         Path(directory).chmod(0o755)
 
 
+def _apk_version(version: str) -> str:
+    base, revision = version.rsplit("-", 1)
+    return f"{base}-r{revision}"
+
+
+def _package_name(version: str, arch: str) -> str:
+    return f"easytier-{version}-{arch}.apk"
+
+
 def build(tag: str, *, dist: Path, upstream: Path | None = None, arch: str = "x86_64") -> Path:
     if arch not in _ELF_MACHINES:
         raise router.BuildError(f"unsupported Alpine architecture: {arch!r}")
     upstream_tag, version = router.parse_tag(tag)
-    base, revision = version.rsplit("-", 1)
-    apk_version = f"{base}-r{revision}"
+    apk_version = _apk_version(version)
     router._check_output_dir(dist)
     if os.geteuid() != 0:
         raise router.BuildError("build as root in an isolated Alpine container so APK files have root ownership")
@@ -101,7 +109,7 @@ def build(tag: str, *, dist: Path, upstream: Path | None = None, arch: str = "x8
 
         stage = work / "stage"
         stage.mkdir()
-        package = stage / f"easytier-{apk_version}-{arch}.apk"
+        package = stage / _package_name(apk_version, arch)
         install_script = router.ROOT / "alpine/easytier.post-install"
         _apk("mkpkg", "--xattrs=no", "-F", str(payload), "-o", str(package),
              "-I", "name:easytier", "-I", f"version:{apk_version}", "-I", f"arch:{arch}",
@@ -123,13 +131,22 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag", help="packager tag (for example v2.7.2-1)")
     parser.add_argument("--arch", choices=_ELF_MACHINES, default="x86_64", help="target architecture (default: x86_64)")
-    parser.add_argument("--dist", type=Path, required=True, help="fresh output directory")
+    parser.add_argument("--dist", type=Path, required=True, help="output or extracted artifact directory")
     parser.add_argument("--upstream", type=Path, help="trusted local upstream assets and commit for an offline build")
+    parser.add_argument("--verify", action="store_true", help="check the exact artifact filenames and SHA256SUMS offline")
     args = parser.parse_args()
+    if args.verify and args.upstream is not None:
+        parser.error("--upstream cannot be used with --verify")
     try:
-        print(build(args.tag, dist=args.dist, upstream=args.upstream, arch=args.arch))
-    except (router.BuildError, OSError, UnicodeError) as exc:
-        print(f"Alpine build failed: {exc}", file=sys.stderr)
+        if args.verify:
+            _, version = router.parse_tag(args.tag)
+            name = _package_name(_apk_version(version), args.arch)
+            router._verify_artifact_set(args.dist, {name})
+        else:
+            print(build(args.tag, dist=args.dist, upstream=args.upstream, arch=args.arch))
+    except (router.BuildError, router.VerificationError, OSError, UnicodeError) as exc:
+        operation = "verification" if args.verify else "build"
+        print(f"Alpine {operation} failed: {exc}", file=sys.stderr)
         return 1
     return 0
 

@@ -6,6 +6,7 @@ import signal
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -44,6 +45,45 @@ def fixture_upstream(root, *, machine):
 
 
 class TestAlpine(unittest.TestCase):
+    def test_candidate_verification_requires_exact_files_and_checksum_records(self):
+        package = "easytier-2.7.2-r2-aarch64.apk"
+        provenance = "provenance.txt"
+        files = {package: b"APK fixture", provenance: b"provenance fixture\n"}
+        records = {name: f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode() for name, data in files.items()}
+        manifest = b"".join(records.values())
+        cases = (
+            ("valid", files, manifest, "v2.7.2-2", "aarch64", None),
+            ("wrong revision", files, manifest, "v2.7.2-3", "aarch64", "unexpected release files"),
+            ("wrong architecture", files, manifest, "v2.7.2-2", "x86_64", "unexpected release files"),
+            ("missing provenance", {package: files[package]}, manifest, "v2.7.2-2", "aarch64", "missing="),
+            ("extra file", files | {"extra": b""}, manifest, "v2.7.2-2", "aarch64", "extra="),
+            ("symlink", files | {provenance: None}, manifest, "v2.7.2-2", "aarch64", "not a regular file"),
+            ("incomplete manifest", files, records[package], "v2.7.2-2", "aarch64", "does not cover exactly"),
+            ("duplicate record", files, manifest + records[package], "v2.7.2-2", "aarch64", "duplicate SHA256SUMS"),
+            ("malformed record", files, manifest + b"bad\n", "v2.7.2-2", "aarch64", "malformed SHA256SUMS"),
+            ("changed APK", files | {package: b"changed"}, manifest, "v2.7.2-2", "aarch64", f"mismatch for {package}"),
+            ("changed provenance", files | {provenance: b"changed"}, manifest, "v2.7.2-2", "aarch64",
+             f"mismatch for {provenance}"),
+        )
+        for case, entries, sums, tag, arch, error in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                for name, data in entries.items():
+                    if data is None:
+                        (root / name).symlink_to(package)
+                    else:
+                        (root / name).write_bytes(data)
+                (root / "SHA256SUMS").write_bytes(sums)
+                result = subprocess.run(
+                    [sys.executable, str(build.ROOT / "alpine.py"), tag, "--arch", arch, "--dist", temp, "--verify"],
+                    capture_output=True, text=True,
+                )
+                if error is None:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(error, result.stderr)
+
     def test_rejects_wrong_arch_loader_and_truncated_program_headers(self):
         for data, reason in (
             (executable(machine=183), "x86_64"),

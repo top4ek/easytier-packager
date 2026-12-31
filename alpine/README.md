@@ -21,6 +21,14 @@ To download a CI build without publishing a release, run **Alpine APK** from Act
 
 Before upgrading and uploading, CI builds the same candidate twice from the verified official inputs and compares the APK, `provenance.txt` and `SHA256SUMS` byte for byte on each architecture.
 
+Before testing the trusted install and upload, CI also checks the exact three regular files and requires `SHA256SUMS` to cover both the requested APK and `provenance.txt`. To repeat this check offline after downloading an artifact, run from a trusted checkout (Python 3.11+, no `apk` or root required):
+
+```sh
+python3 alpine.py v2.7.2-2 --arch aarch64 --dist /path/to/extracted-artifact --verify
+```
+
+Set the tag and architecture to the candidate you requested. This checks file names and checksums, not the authenticity of the APK.
+
 CI also signs a copy in a separate offline Alpine container using a temporary key. It checks that installation fails before the public key is trusted and succeeds afterwards without `--allow-untrusted`. Neither key nor the signed copy leaves that container; the downloadable APK is still unsigned.
 
 ## Install offline and activate explicitly
