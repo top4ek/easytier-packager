@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+
+case "$1" in
+    configure)
+        # Do not contact the host service manager for an offline image.
+        if [ -n "${DPKG_ROOT:-}" ] || [ ! -d /run/systemd/system ]; then
+            exit 0
+        fi
+        systemctl daemon-reload
+        # No previously configured version means no service to restart.
+        [ -n "${2:-}" ] || exit 0
+        state=$(systemctl show --property=ActiveState --value easytier.service)
+        case "$state" in
+            active|reloading)
+                # Validate the new binary without stopping the old process first.
+                /usr/lib/easytier-unifi/check-config
+                systemctl try-restart easytier.service
+                ;;
+        esac
+        ;;
+esac

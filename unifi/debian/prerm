@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+# Upgrade, failed-upgrade and deconfigure are not explicit removals.
+[ "$1" = remove ] || exit 0
+if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
+    systemctl stop easytier.service
+    systemctl --no-reload disable easytier.service
+else
+    systemctl --root="${DPKG_ROOT:-/}" disable easytier.service
+fi

@@ -1,106 +1,36 @@
-# EasyTier for UniFi OS (UDM SE / arm64)
+# EasyTier for UniFi OS ARM64
 
-This is the offline installer for the UniFi OS `arm64` tarball
-(`easytier-unifi_<upstream-version>-<revision>_arm64.tar.gz`). The package root contains
-`install.sh`, `easytier.service`, `bin/easytier-core`, `bin/easytier-cli`,
-`config.toml.example`, and license/provenance notices under `licenses/`.
-This README is not included in the released package.
+The native `easytier-unifi_<version>_arm64.deb` is an integration candidate, not a published release. It targets Cloud Gateways with an ARM64 UniFi OS host, dpkg, systemd, persistent `/data`, and TUN. It has not been tested on a gateway.
 
-## Files
+## Install and activate
 
-- `/data/easytier/bin/easytier-core`, `/data/easytier/bin/easytier-cli`: installed programs
-- `/data/easytier/config.toml`: your active configuration (never created or overwritten by the installer)
-- `/data/easytier/config.toml.example`: example configuration copied during install
-- `/data/easytier/easytier.service`: copy of the unit used by `repair`
-- `/etc/systemd/system/easytier.service`: systemd unit registration
-- `/data/easytier/state/enabled`: remembered boot-enablement state
-
-`/data` is used to keep configuration and state across ordinary reboots, but
-UniFi OS firmware upgrades are not guaranteed to preserve `/data`. Keep your own
-backup of `/data/easytier/config.toml` and any secrets before upgrading firmware.
-
-## Offline installation
-
-Copy the tarball to the router, extract it into a temporary directory, and run
-the installer as root:
+Copy the verified DEB to the gateway and install it as root. The host must already have systemd installed; `dpkg -i` does not fetch dependencies.
 
 ```sh
-mkdir -p /tmp/easytier
-tar -xzf easytier-unifi_<version>_arm64.tar.gz -C /tmp/easytier
-cd /tmp/easytier
-sh ./install.sh install
+dpkg -i ./easytier-unifi_<version>_arm64.deb
 ```
 
-Installation places the programs, copies `config.toml.example`, and registers
-the systemd unit. It does **not** create an active `config.toml`, and it does
-not start or enable the service. Create your own configuration from the
-example (the example contains placeholders, never real credentials or public
-peers):
+Installation registers `easytier.service` without creating an active config, starting the service, or enabling it at boot. Once `/data` is mounted, initialize a new config only if you do not already have one:
 
 ```sh
-cp /data/easytier/config.toml.example /data/easytier/config.toml
-chmod 600 /data/easytier/config.toml
+[ -d /data/easytier ] || install -d -m 0700 /data/easytier
+if [ ! -e /data/easytier/config.toml ] && [ ! -L /data/easytier/config.toml ]; then
+    install -m 0600 /usr/share/doc/easytier-unifi/config.toml.example /data/easytier/config.toml
+fi
 vi /data/easytier/config.toml
+systemctl enable --now easytier
 ```
 
-Then explicitly enable boot startup and/or start it:
+Use `systemctl start`, `stop`, `status`, `restart` and `disable` with `easytier` as usual. `disable` changes boot policy; use `disable --now` to also stop the current instance. The unit orders startup after the mount units for `/data/easytier`, then checks TUN, a readable non-empty config, and `easytier-core --check-config`. Config validation output is suppressed so it cannot expose secrets in the journal.
 
-```sh
-sh ./install.sh enable      # check config and enable at boot (does not start)
-sh ./install.sh start       # check config, TUN and core --check-config, then start
-sh ./install.sh status
-```
+## Upgrade, reinstall or downgrade
 
-## Commands
+Install the desired local DEB with `dpkg -i`. Config bytes and permissions and systemd boot enablement are unchanged. Only a running instance is restarted, and only after the new binary validates the config and TUN. If config validation fails, the old process is not stopped. Reload and restart failures are reported by dpkg; it does not roll back binaries automatically. Fix the cause and run `dpkg --configure easytier-unifi`, then use `systemctl` to start the service explicitly if it is stopped. To downgrade, install a previous compatible DEB; `v2.7.2-1` was not a DEB.
 
-```sh
-sh ./install.sh install     # install, preserving existing config and state
-sh ./install.sh upgrade     # replace programs/unit, preserving config and state
-sh ./install.sh repair      # restore /etc/systemd/system/easytier.service
-sh ./install.sh enable      # enable at boot (requires config)
-sh ./install.sh disable     # stop if running and disable at boot
-sh ./install.sh start       # requires enablement, config, TUN and --check-config
-sh ./install.sh stop
-sh ./install.sh restart     # requires enablement, config, TUN and --check-config
-sh ./install.sh status
-sh ./install.sh uninstall   # remove service and programs, keep /data/easytier data
-```
+## Remove or purge
 
-`start` and `restart` require explicit enablement, a readable non-empty
-`/data/easytier/config.toml`, a usable `/dev/net/tun`, and a successful
-`easytier-core --check-config -c /data/easytier/config.toml` run. The
-`systemd` unit also runs `--check-config` in `ExecStartPre` with output
-redirected so secrets are not written to the journal.
-
-## Upgrade and rollback
-
-`upgrade` keeps `/data/easytier/config.toml`, secrets, and boot-enablement.
-Only a service that was running before the upgrade is restarted. If the
-config check, validation, or restart fails, the previous binaries and unit are
-restored and the previous running state is recovered; the command reports the
-failure and exits non-zero.
+`apt remove easytier-unifi` stops and disables the service and removes the packaged unit, leaving `/data/easytier/config.toml`. `apt purge easytier-unifi` also removes that config, even after a prior removal. Purge does not delete the data directory, other files in it, or shared boot infrastructure. Mount `/data` before purging.
 
 ## Firmware upgrades
 
-UniFi OS firmware upgrades can remove `/etc/systemd/system` and may not keep
-`/data`. If `/data/easytier` survived, re-extract the package and run:
-
-```sh
-sh ./install.sh repair
-```
-
-`repair` restores `/etc/systemd/system/easytier.service` from
-`/data/easytier/easytier.service`, reloads systemd, and restores boot
-enablement if it was previously enabled. It does not start the service. If
-`/data/easytier` was lost, restore your configuration backup and run `install`
-again.
-
-## Uninstall
-
-```sh
-sh ./install.sh uninstall
-```
-
-This stops and disables the service, removes the unit and installed binaries,
-and keeps `/data/easytier/config.toml` plus any other user files in
-`/data/easytier`.
+Keep a copy of the verified DEB and a private copy of the config off-device. This candidate does not cache itself or install a firmware recovery trigger. The offline recovery artifact and persisted boot policy are tracked in #17, and firmware boot integration is tracked in #18. Do not rely on the candidate for unattended recovery or a factory reset.

@@ -28,6 +28,8 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s tests
+      - name: Exercise UniFi dpkg lifecycle in an isolated root
+        run: sudo unshare --net -- env EASYTIER_UNIFI_CHROOT_TEST=1 python3 -m unittest discover -s tests -p test_unifi.py
       - name: Select next revision
         id: select
         env:

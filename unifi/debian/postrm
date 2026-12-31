@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+case "$1" in
+    remove)
+        if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
+            systemctl daemon-reload
+        fi
+        ;;
+    purge)
+        data=${DPKG_ROOT:-}/data/easytier
+        if [ -L "$data" ]; then
+            printf 'easytier: refusing to purge config through a symlink: %s\n' "$data" >&2
+            exit 1
+        fi
+        rm -f -- "$data/config.toml"
+        ;;
+esac

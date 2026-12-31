@@ -9,12 +9,13 @@ As a router administrator I want verified, offline-installable packages for the 
    Start at vX.Y.Z-1, skip unchanged or older versions, and increment the packaging revision only for a manual rebuild.
    Fail on API errors and serialize publishers.
 2. Verify upstream ZIP digests and ELF targets, then package only core and cli with license notices and source provenance.
-   Publish three Entware IPKs (mipsel-3.4, mips-3.4, aarch64-3.10) and an arm64 UniFi OS UDM SE tar.gz with an offline installer.
+   Publish three Entware IPKs (mipsel-3.4, mips-3.4, aarch64-3.10) and a native ARM64 DEB for compatible UniFi OS Cloud Gateways.
 3. Provide a single example, never active credentials or public peers.
    Use /opt/etc/easytier/config.toml on Entware and /data/easytier/config.toml on UniFi.
-   Require explicit enablement, check TUN and configuration before starting, support start/stop/status/restart and reboot startup.
+   Start only at the administrator's request or on an explicitly enabled boot; check TUN and configuration before starting.
    Preserve state, secrets and enablement on upgrade, validate before restarting only previously running instances and report failures.
-   Keep user data on removal and support restoring systemd registration after firmware upgrades.
+   Keep user configuration on removal; UniFi purge removes EasyTier configuration without touching unrelated data.
+   Provide offline recovery of the installed UniFi version and boot policy after a firmware upgrade when the required storage and boot trigger survive.
 4. Test through public interfaces without QEMU, verify the entire set before publishing a draft with SHA256SUMS, and recover interrupted drafts without replacing published assets.
    Pin actions and isolate write permission to publication.
 
