@@ -17,7 +17,7 @@ The default architecture is `x86_64`. The build verifies the official release ar
 
 This build writes only `easytier-<version>-r<revision>-<arch>.apk`, `provenance.txt` and `SHA256SUMS`. The scheduled Entware/UniFi publisher does not consume it. To publish Alpine alongside those packages, coordinate with [the release integration gate](https://github.com/top4ek/easytier-packager/issues/21): change the producer, verifier's exact expected set, publisher and download docs together, and add offline APK lifecycle verification to that gate.
 
-To download a CI build without publishing a release, run **Alpine APK** from Actions on the repository's `main` branch, then download and extract `easytier-alpine-x86_64` or `easytier-alpine-aarch64` for the target returned by `apk --print-arch`. Each artifact contains the exact `2.7.2-r2` APK tested as an offline upgrade on its native architecture, plus `provenance.txt` and `SHA256SUMS`. Pull requests also run this check; use a trusted `main` run for installation, not an unreviewed PR. The artifacts expire after seven days.
+To download a CI build without publishing a release, run **Alpine APK** from Actions on the repository's `main` branch. Set **revision** to `2` (the default) or a higher integer without leading zeros. Download and extract `easytier-alpine-x86_64` or `easytier-alpine-aarch64` for the target returned by `apk --print-arch`. Each artifact contains the exact `2.7.2-r<revision>` APK tested as an offline upgrade from `2.7.2-r1` on its native architecture, plus `provenance.txt` and `SHA256SUMS`. Pull requests test revision `2`; use a trusted `main` run for installation, not an unreviewed PR. The artifacts expire after seven days.
 
 CI also signs a copy in a separate offline Alpine container using a temporary key. It checks that installation fails before the public key is trusted and succeeds afterwards without `--allow-untrusted`. Neither key nor the signed copy leaves that container; the downloadable APK is still unsigned.
 
@@ -26,8 +26,9 @@ CI also signs a copy in a separate offline Alpine container using a temporary ke
 No signing key is needed for manual installation. Transfer all three output files from a build you trust. A checksum detects corruption, but does not authenticate a download: never use `--allow-untrusted` for an APK from an unverified source. Run these commands as root, from the output directory:
 
 ```sh
+revision=2  # Set this to the revision of the APK you downloaded.
 sha256sum -c SHA256SUMS &&
-  apk add --network=no --allow-untrusted "./easytier-2.7.2-r2-$(apk --print-arch).apk" &&
+  apk add --network=no --allow-untrusted "./easytier-2.7.2-r${revision}-$(apk --print-arch).apk" &&
   easytier-core --version &&
   easytier-cli --version
 ```

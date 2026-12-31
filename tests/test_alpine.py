@@ -113,6 +113,7 @@ class TestAlpine(unittest.TestCase):
         secret = "local-integration-test-secret"
         upstream = Path(os.environ["EASYTIER_ALPINE_UPSTREAM"])
         candidate = os.environ.get("EASYTIER_ALPINE_CANDIDATE_DIR")
+        revision = os.environ.get("EASYTIER_ALPINE_REVISION", "2")
 
         def run(*args, check=True):
             result = subprocess.run(args, timeout=15, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -138,10 +139,10 @@ class TestAlpine(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             apk = ("apk", "--network=no")
 
-            def package(revision, dist):
-                alpine.build(f"v2.7.2-{revision}", dist=dist, upstream=upstream, arch=ARCH)
+            def package(package_revision, dist):
+                alpine.build(f"v2.7.2-{package_revision}", dist=dist, upstream=upstream, arch=ARCH)
                 subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=dist, check=True)
-                return str(dist / f"easytier-2.7.2-r{revision}-{ARCH}.apk")
+                return str(dist / f"easytier-2.7.2-r{package_revision}-{ARCH}.apk")
 
             first = package(1, Path(temp) / "r1")
             untrusted = run(*apk, "add", first, check=False)
@@ -249,9 +250,9 @@ class TestAlpine(unittest.TestCase):
             for name in (client, beacon):
                 run("rc-service", name, "stop")
 
-            upgrade_dist = Path(candidate) if candidate else Path(temp) / "r2"
-            run(*apk, "add", "--allow-untrusted", package(2, upgrade_dist))
-            run(*apk, "info", "--exists", "easytier=2.7.2-r2")
+            upgrade_dist = Path(candidate) if candidate else Path(temp) / f"r{revision}"
+            run(*apk, "add", "--allow-untrusted", package(revision, upgrade_dist))
+            run(*apk, "info", "--exists", f"easytier=2.7.2-r{revision}")
             self.assertEqual(getpwnam("easytier").pw_uid, user.pw_uid)
             self.assertEqual((etc.stat().st_gid, stat.S_IMODE(etc.stat().st_mode)), (group.gr_gid, 0o750))
             self.assertTrue(enabled.is_symlink())
