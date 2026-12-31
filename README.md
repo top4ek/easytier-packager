@@ -10,7 +10,7 @@ For private repositories, use an authenticated workstation rather than storing a
 From a clean download directory on Linux run `sha256sum --check --ignore-missing SHA256SUMS` and confirm your chosen file is listed as `OK` before transferring it.
 
 - **[Keenetic with Entware](entware/README.md):** run `opkg print-architecture` and match `mipsel-3.4`, `mips-3.4` or `aarch64-3.10` exactly. Install the local IPK using `opkg install ./<filename>.ipk`.
-- **[UniFi OS ARM64](unifi/README.md):** use the native DEB instructions for integration builds. The DEB is not published yet.
+- **[UniFi OS ARM64](unifi/README.md):** use the native DEB for compatible Cloud Gateways. Do not treat the archive from `v2.7.2-1` as a DEB or a downgrade target.
 
 Neither package activates a new tunnel on fresh install.
 Create a private `config.toml` from the example, replace the network name and secret, configure peers, address and routing policy, then explicitly enable and start the service.
@@ -31,7 +31,7 @@ Use **Actions > Router packages > Run workflow** on `main` for an immediate chec
 A lower upstream version never triggers a downgrade.
 
 Pull requests build without publishing.
-Router releases are paused while the native UniFi DEB is under integration. Leave `UNIFI_DEB_RELEASES_ENABLED` unset until the lifecycle and offline recovery are ready and the integration checks in #21 pass. Alpine releases are unaffected.
+Router releases are gated separately from merging. Leave `UNIFI_DEB_RELEASES_ENABLED` unset until the operator approves publication under #22. The daily check remains scheduled; Alpine releases are unaffected.
 Only the publication job receives write access.
 A failed upload leaves an unpublished draft that the next attempt can resume.
 A draft marked as a prerelease is not resumed by the stable publisher; if it blocks the intended tag, inspect it in GitHub before retrying.
@@ -51,7 +51,7 @@ python3 build.py v2.7.2-2
 ```
 
 The build writes three Entware IPKs, one candidate `easytier-unifi_<version>_arm64.deb`, `provenance.txt` and `SHA256SUMS` into `dist/`.
-The candidate does not yet provision offline recovery and is not ready to replace the previously published UniFi archive on a gateway.
+The UniFi DEB prepares local offline recovery. Recovery after a firmware update depends on persistent storage and the boot trigger surviving; no gateway firmware was tested.
 Use a fresh output directory for each build.
 Tests exercise isolated service lifecycles and package contents, not router kernels or CPU emulation.
 
