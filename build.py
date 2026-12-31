@@ -36,6 +36,8 @@ IPK_ARCHES = {
 }
 UNIFI_ARCH = ("aarch64", (2, 1, 183))
 UPSTREAM_ARCHES = ("mipsel", "mips", "aarch64")
+TARGETS = ("ipk", "deb")
+
 ELF_NAMES = {(1, 1, 8): "ELF32 little-endian MIPS", (1, 2, 8): "ELF32 big-endian MIPS",
              (2, 1, 183): "ELF64 little-endian AArch64"}
 
@@ -117,6 +119,10 @@ def package_names(tag: str) -> tuple[set[str], dict[str, str], str]:
     ipks = {arch: f"{PACKAGE_NAME}_{version}_{arch}.ipk" for arch in IPK_ARCHES}
     unifi = f"{UNIFI_PACKAGE_NAME}_{version}_{UNIFI_DEB_ARCH}.deb"
     return set(ipks.values()) | {unifi}, ipks, unifi
+
+
+def _target_arches(target: str | None) -> tuple[str, ...]:
+    return (UNIFI_ARCH[0],) if target == "deb" else UPSTREAM_ARCHES
 
 
 _ELF_SPECS = {upstream: spec for _, (upstream, spec) in IPK_ARCHES.items()}
@@ -308,15 +314,14 @@ def download_upstream(upstream_tag: str, dest: Path, *, arches: tuple[str, ...] 
     assets = {asset.get("name"): asset for asset in release.get("assets", [])}
     required = [f"easytier-linux-{arch}-{upstream_tag}.zip" for arch in arches]
 
-    def fetch(name: str) -> Path:
+    def fetch(names: list[str]) -> None:
         result = subprocess.run(
             ["gh", "release", "download", upstream_tag, "--repo", UPSTREAM_REPO,
-             "--pattern", name, "--dir", str(dest), "--clobber"],
+             "--dir", str(dest), "--clobber", *(arg for name in names for arg in ("--pattern", name))],
             capture_output=True, text=True,
         )
         if result.returncode != 0:
-            raise BuildError(f"failed to download {name} from {upstream_tag}: {result.stderr.strip()}")
-        return dest / name
+            raise BuildError(f"failed to download from {upstream_tag}: {result.stderr.strip()}")
 
     for name in required + ["SHA256SUMS"]:
         if name not in assets:
@@ -325,7 +330,7 @@ def download_upstream(upstream_tag: str, dest: Path, *, arches: tuple[str, ...] 
     sums_path = dest / "SHA256SUMS"
     sums_digest = _asset_sha256(assets["SHA256SUMS"])
     if not sums_digest or not sums_path.is_file() or _sha256_file(sums_path) != sums_digest:
-        fetch("SHA256SUMS")
+        fetch(["SHA256SUMS"])
         if sums_digest and _sha256_file(sums_path) != sums_digest:
             raise BuildError(f"SHA-256 mismatch for downloaded SHA256SUMS from {upstream_tag}")
     published_sums = _read_sha256sums(sums_path)
@@ -338,14 +343,14 @@ def download_upstream(upstream_tag: str, dest: Path, *, arches: tuple[str, ...] 
         if github_digest is not None and github_digest != expected:
             raise BuildError(f"upstream digest disagrees with SHA256SUMS for {name}")
 
-    for name in required:
-        expected = published_sums[name]
-        target = dest / name
-        if not target.is_file() or _sha256_file(target) != expected:
-            fetch(name)
-        actual = _sha256_file(target)
-        if actual != expected:
-            raise BuildError(f"SHA-256 mismatch for downloaded {name}: expected {expected}, got {actual}")
+    missing = [name for name in required
+               if not (dest / name).is_file() or _sha256_file(dest / name) != published_sums[name]]
+    if missing:
+        fetch(missing)
+    for name in missing:
+        actual = _sha256_file(dest / name)
+        if actual != published_sums[name]:
+            raise BuildError(f"SHA-256 mismatch for downloaded {name}: expected {published_sums[name]}, got {actual}")
 
     (dest / "UPSTREAM_COMMIT").write_text(_gh_upstream_commit(upstream_tag) + "\n")
     return dest
@@ -400,11 +405,11 @@ def _read_upstream_archive(upstream_dir: Path, name: str, sums: dict[str, str]) 
     return binaries, actual
 
 
-def _load_upstream_binaries(upstream_dir: Path, upstream_tag: str) -> tuple[dict[tuple[str, str], bytes], dict[str, str]]:
+def _load_upstream_binaries(upstream_dir: Path, upstream_tag: str, arches: tuple[str, ...]) -> tuple[dict[tuple[str, str], bytes], dict[str, str]]:
     sums = _read_sha256sums(upstream_dir / "SHA256SUMS")
     asset_digests: dict[str, str] = {}
     binaries: dict[tuple[str, str], bytes] = {}
-    for upstream_arch in UPSTREAM_ARCHES:
+    for upstream_arch in arches:
         name = f"easytier-linux-{upstream_arch}-{upstream_tag}.zip"
         tools, asset_digests[name] = _read_upstream_archive(upstream_dir, name, sums)
         for tool, data in tools.items():
@@ -588,10 +593,10 @@ def _deb_files(package: Path, option: str, expected: dict[str, int]) -> dict[str
     return files
 
 
-def _build_into(stage: Path, tag: str, root: Path, upstream_dir: Path) -> None:
+def _build_into(stage: Path, tag: str, root: Path, upstream_dir: Path, target: str | None) -> None:
     upstream_tag, version = parse_tag(tag)
     _, ipk_names, unifi_name = package_names(tag)
-    binaries, asset_digests = _load_upstream_binaries(upstream_dir, upstream_tag)
+    binaries, asset_digests = _load_upstream_binaries(upstream_dir, upstream_tag, _target_arches(target))
     commit_file = upstream_dir / "UPSTREAM_COMMIT"
     if commit_file.is_file():
         upstream_commit = commit_file.read_text().strip()
@@ -611,20 +616,32 @@ def _build_into(stage: Path, tag: str, root: Path, upstream_dir: Path) -> None:
     provenance_bytes = _provenance(
         tag, version, upstream_tag, upstream_commit, asset_digests, license_digests,
     ).encode()
+    docs = {**licenses, "provenance.txt": provenance_bytes}
+    if target != "deb":
+        _build_ipks(stage, root, ipk_names, binaries, version, config_bytes, docs)
+    if target != "ipk":
+        files = {path: binaries[(UNIFI_ARCH[0], PurePosixPath(path).name)] for path in UNIFI_BINARIES}
+        files.update(_unifi_sources(root, BuildError))
+        files[f"{UNIFI_DOC}/config.toml.example"] = config_bytes
+        files.update({f"{UNIFI_DOC}/{name}": data for name, data in docs.items()})
+        _make_unifi(stage / unifi_name, version, files)
 
-    # Entware inputs.
+    (stage / "provenance.txt").write_bytes(provenance_bytes)
+    _write_checksums(stage)
+
+
+def _write_checksums(directory: Path) -> None:
+    records = "".join(f"{_sha256_file(path)}  {path.name}\n" for path in sorted(directory.iterdir()))
+    (directory / "SHA256SUMS").write_text(records)
+
+
+def _build_ipks(stage, root, ipk_names, binaries, version, config_bytes, docs) -> None:
     entware_data = _collect_tree(root / "entware" / "data")
     control_scripts = _collect_tree(root / "entware" / "control")
     control_scripts.pop("control", None)
     for mandatory in ("postinst", "prerm"):
         if mandatory not in control_scripts:
             raise BuildError(f"missing entware/control/{mandatory}")
-
-    lifecycle = _unifi_sources(root, BuildError)
-
-    docs = {**licenses, "provenance.txt": provenance_bytes}
-
-    checksums = {}
     for arch, (upstream_arch, _spec) in IPK_ARCHES.items():
         data_files = dict(entware_data)
         data_files.update({
@@ -637,20 +654,6 @@ def _build_into(stage: Path, tag: str, root: Path, upstream_dir: Path) -> None:
         ipk_name = ipk_names[arch]
         data = _make_ipk(data_files, control_scripts, version, arch)
         (stage / ipk_name).write_bytes(data)
-        checksums[ipk_name] = _sha256(data)
-
-    files = {path: binaries[(UNIFI_ARCH[0], PurePosixPath(path).name)] for path in UNIFI_BINARIES}
-    files.update(lifecycle)
-    files[f"{UNIFI_DOC}/config.toml.example"] = config_bytes
-    files.update({f"{UNIFI_DOC}/{name}": data for name, data in docs.items()})
-    unifi = stage / unifi_name
-    _make_unifi(unifi, version, files)
-    checksums[unifi_name] = _sha256_file(unifi)
-
-    (stage / "provenance.txt").write_bytes(provenance_bytes)
-    checksum_lines = [f"{digest}  {name}" for name, digest in sorted(checksums.items())]
-    checksum_lines.append(f"{_sha256(provenance_bytes)}  provenance.txt")
-    (stage / "SHA256SUMS").write_text("\n".join(checksum_lines) + "\n")
 
 
 def _check_output_dir(dist: Path) -> None:
@@ -679,21 +682,22 @@ def _publish_stage(stage: Path, dist: Path) -> None:
         raise
 
 
-def build(tag: str, *, root: Path = ROOT, dist: Path | None = None, upstream: Path | None = None) -> Path:
+def build(tag: str, *, root: Path = ROOT, dist: Path | None = None, upstream: Path | None = None,
+          target: str | None = None) -> Path:
     root = Path(root)
-    parse_tag(tag)
+    upstream_tag, _ = parse_tag(tag)
     dist = Path(dist) if dist is not None else root / "dist"
     _check_output_dir(dist)
     with tempfile.TemporaryDirectory(prefix="easytier-build-") as work:
         work_path = Path(work)
         if upstream is None:
-            upstream_dir = download_upstream(parse_tag(tag)[0], work_path / "upstream")
+            upstream_dir = download_upstream(upstream_tag, work_path / "upstream", arches=_target_arches(target))
         else:
             upstream_dir = Path(upstream)
         stage = work_path / "stage"
         stage.mkdir()
-        _build_into(stage, tag, root, upstream_dir)
-        verify(stage, tag, root=root)
+        _build_into(stage, tag, root, upstream_dir, target)
+        verify(stage, tag, root=root, target=target)
         _publish_stage(stage, dist)
     return dist
 
@@ -778,7 +782,7 @@ def _verify_source_files(members: dict[str, tuple[bytes | None, int, bool, str]]
             raise VerificationError(f"{label}: {path} differs from source")
 
 
-def _verify_artifact_set(directory: Path, names: set[str]) -> None:
+def _verify_artifact_set(directory: Path, names: set[str]) -> dict[str, str]:
     if not directory.is_dir():
         raise VerificationError(f"release directory does not exist: {directory}")
     expected = names | {"SHA256SUMS", "provenance.txt"}
@@ -813,6 +817,7 @@ def _verify_artifact_set(directory: Path, names: set[str]) -> None:
         actual_digest = _sha256_file(directory / name)
         if actual_digest != digest:
             raise VerificationError(f"SHA-256 mismatch for {name}")
+    return sums
 
 
 def _verify_provenance(data: bytes, *, tag: str, version: str, upstream_tag: str,
@@ -851,27 +856,30 @@ def _verify_provenance(data: bytes, *, tag: str, version: str, upstream_tag: str
     return values
 
 
-def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
+def verify(directory: Path, tag: str, *, root: Path = ROOT, target: str | None = None) -> None:
+    _verify_target(directory, tag, root=root, target=target)
+
+
+def _verify_target(directory, tag, *, root=ROOT, target=None, shared_binaries=None):
     try:
         upstream_tag, version = parse_tag(tag)
     except BuildError as exc:
         raise VerificationError(str(exc)) from exc
     directory = Path(directory)
     names, ipk_names, unifi_name = package_names(tag)
-    _verify_artifact_set(directory, names)
+    if target == "ipk":
+        names = set(ipk_names.values())
+    elif target == "deb":
+        names = {unifi_name}
+    sums = _verify_artifact_set(directory, names)
     provenance_bytes = (directory / "provenance.txt").read_bytes()
     values = _verify_provenance(provenance_bytes, tag=tag, version=version, upstream_tag=upstream_tag,
-                                arches=UPSTREAM_ARCHES)
+                                arches=_target_arches(target))
 
     license_sources = _read_source_files(root, tuple(_LICENSE_INPUTS.values()))
     for name, path in _LICENSE_INPUTS.items():
         if values[f"license.{name}"] != f"sha256:{_sha256(license_sources[path])}":
             raise VerificationError(f"license digest differs from source: {name}")
-
-    control_sources = _read_source_files(root / "entware/control", ("./postinst", "./prerm"))
-    entware_sources = _read_source_files(root / "entware/data", (
-        "./opt/etc/init.d/S99easytier", "./opt/share/easytier/service.sh",
-    ))
 
     config_example = _read_source_files(root, ("config.toml.example",))["config.toml.example"]
     try:
@@ -879,8 +887,19 @@ def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise VerificationError("source config.toml.example is not valid UTF-8 TOML") from exc
 
-    unifi_upstream_arch = UNIFI_ARCH[0]
-    shared_binaries: dict[str, bytes] = {}
+    if target != "deb":
+        shared_binaries = _verify_ipks(directory, ipk_names, root, version, config_example, provenance_bytes, values)
+    if target != "ipk":
+        _verify_unifi(directory, unifi_name, root, version, config_example, provenance_bytes, values, shared_binaries)
+    return sums, values, shared_binaries
+
+
+def _verify_ipks(directory, ipk_names, root, version, config_example, provenance_bytes, values):
+    control_sources = _read_source_files(root / "entware/control", ("./postinst", "./prerm"))
+    entware_sources = _read_source_files(root / "entware/data", (
+        "./opt/etc/init.d/S99easytier", "./opt/share/easytier/service.sh",
+    ))
+    shared_binaries = {}
     for arch, (upstream_arch, _spec) in IPK_ARCHES.items():
         name = ipk_names[arch]
         raw = (directory / name).read_bytes()
@@ -921,10 +940,13 @@ def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
         cli = _require_file(data_members, "./opt/bin/easytier-cli", name)
         _check_elf_arch(core, upstream_arch, f"{name}:easytier-core", VerificationError)
         _check_elf_arch(cli, upstream_arch, f"{name}:easytier-cli", VerificationError)
-        if upstream_arch == unifi_upstream_arch:
-            shared_binaries.update({"easytier-core": core, "easytier-cli": cli})
+        if upstream_arch == UNIFI_ARCH[0]:
+            shared_binaries.update({"easytier-core": _sha256(core), "easytier-cli": _sha256(cli)})
         _verify_bundled_licenses(data_members, license_prefix, name, provenance_bytes, values)
+    return shared_binaries
 
+
+def _verify_unifi(directory, unifi_name, root, version, config_example, provenance_bytes, values, shared_binaries):
     package = directory / unifi_name
     _verify_deb_envelope(package)
     control = _deb_files(package, "--ctrl-tarfile", _UNIFI_CONTROL_MODES)
@@ -939,8 +961,8 @@ def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
         raise VerificationError(f"{unifi_name}: config.toml.example differs from source")
     for path in UNIFI_BINARIES:
         tool = PurePosixPath(path).name
-        _check_elf_arch(unifi[path], unifi_upstream_arch, f"{unifi_name}:{tool}", VerificationError)
-        if unifi[path] != shared_binaries[tool]:
+        _check_elf_arch(unifi[path], UNIFI_ARCH[0], f"{unifi_name}:{tool}", VerificationError)
+        if shared_binaries and _sha256(unifi[path]) != shared_binaries[tool]:
             raise VerificationError(f"{unifi_name}: {tool} differs from the Entware AArch64 package")
     if unifi[f"{UNIFI_DOC}/provenance.txt"] != provenance_bytes:
         raise VerificationError(f"{unifi_name}: embedded provenance mismatch")
@@ -962,9 +984,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent, help="repository/platform root")
     parser.add_argument("--dist", type=Path, default=None, help="output directory (default: <root>/dist)")
     parser.add_argument("--upstream-dir", type=Path, default=None, help="pre-downloaded upstream assets directory")
+    parser.add_argument("--target", choices=TARGETS, help="build only one package format")
     args = parser.parse_args(argv)
     try:
-        dist = build(args.tag, root=args.root, dist=args.dist, upstream=args.upstream_dir)
+        dist = build(args.tag, root=args.root, dist=args.dist, upstream=args.upstream_dir, target=args.target)
     except (BuildError, VerificationError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

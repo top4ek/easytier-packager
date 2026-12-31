@@ -19,7 +19,7 @@ from unittest.mock import patch
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 import build as buildmod  # noqa: E402
-from publish import publish  # noqa: E402
+from publish import _release_assets  # noqa: E402
 
 TAG = "v2.7.2-2"
 VERSION = "2.7.2-2"
@@ -433,32 +433,52 @@ class BuildTests(unittest.TestCase):
                 sums.write_text(manifest.replace(sha256(original), sha256(package.read_bytes())))
                 with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
                     with self.assertRaisesRegex(buildmod.VerificationError, "unexpected DEB archive data"):
-                        publish(TAG)
+                        buildmod.verify(out, TAG)
 
-    def test_publisher_accepts_verified_deb_release_set(self):
-        out = self.build()
-        self.addCleanup(os.chdir, Path.cwd())
-        os.chdir(out.parent)
-        assets = [dict(name=p.name, digest="sha256:" + sha256(p.read_bytes()), state="uploaded")
-                  for p in out.iterdir()]
-        draft = dict(tag_name=TAG, draft=True, name=TAG, id=17, prerelease=False)
-        previous = dict(tag_name="v2.7.2-1", draft=False, prerelease=False)
-        real_run = subprocess.run
-        requests = []
+    def test_release_assembly_requires_each_verified_variant_and_matching_provenance(self):
+        arches = ("aarch64", "mips")
+        candidates = self.tmp / "candidates"
+        ipk = candidates / "packages-ipk"
+        deb = candidates / "packages-deb"
+        apk = candidates / "packages-apk"
+        buildmod.build(TAG, root=self.root, upstream=self.upstream, dist=ipk, target="ipk")
+        buildmod.build(TAG, root=self.root, upstream=self.upstream, dist=deb, target="deb")
+        apk.mkdir()
+        apk_names = {f"easytier-2.7.2-r2-{arch}.apk" for arch in arches}
+        for name in apk_names:
+            (apk / name).write_bytes(name.encode())
+        provenance = "\n".join(line for line in (ipk / "provenance.txt").read_text().splitlines()
+                               if "easytier-linux-mipsel" not in line).replace(VERSION, "2.7.2-r2") \
+            .replace("tag=v2.7.2-r2", f"tag={TAG}") + "\n"
+        (apk / "provenance.txt").write_text(provenance)
+        buildmod._write_checksums(apk)
+        metadata = self.tmp / "metadata"
+        assets = _release_assets(TAG, candidates, arches, metadata)
+        self.assertEqual(set(assets), RELEASE_FILES | apk_names)
+        checksums = dict(line.split("  ", 1)[::-1] for line in (metadata / "SHA256SUMS").read_text().splitlines())
+        self.assertEqual(checksums, {name: sha256(path.read_bytes()) for name, (path, _) in assets.items()
+                                    if name != "SHA256SUMS"})
 
-        def capture_gh(args, **kwargs):
-            if args[0] != "gh":
-                return real_run(args, **kwargs)
-            requests.append(args)
-            return subprocess.CompletedProcess(args, 0)
-
-        with (patch.dict(os.environ, GITHUB_SHA=COMMIT),
-              patch("publish.releases", return_value=[previous, draft]),
-              patch("publish._draft_assets", return_value=assets),
-              patch("publish.subprocess.run", side_effect=capture_gh)):
-            publish(TAG)
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0][:6], ["gh", "api", "--silent", "-X", "PATCH", "repos/{owner}/{repo}/releases/17"])
+        for directory in (ipk, deb, apk):
+            with self.subTest(missing=directory.name):
+                renamed = directory.with_suffix(".missing")
+                directory.rename(renamed)
+                try:
+                    with self.assertRaisesRegex(buildmod.VerificationError, directory.name):
+                        _release_assets(TAG, candidates, arches, self.tmp / "rejected")
+                finally:
+                    renamed.rename(directory)
+        path = apk / next(iter(sorted(apk_names)))
+        path.unlink()
+        with self.assertRaisesRegex(buildmod.VerificationError, path.name):
+            _release_assets(TAG, candidates, arches, self.tmp / "rejected")
+        path.write_bytes(path.name.encode())
+        other_commit = "f" * 40
+        (apk / "provenance.txt").write_text(provenance.replace(COMMIT, other_commit))
+        (apk / "SHA256SUMS").unlink()
+        buildmod._write_checksums(apk)
+        with self.assertRaisesRegex(buildmod.VerificationError, "disagree on provenance"):
+            _release_assets(TAG, candidates, arches, self.tmp / "rejected")
 
     def test_verify_rejects_duplicate_tar_members_even_with_valid_checksums(self):
         out = self.build()
@@ -549,7 +569,7 @@ class BuildTests(unittest.TestCase):
                 try:
                     with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
                         with self.assertRaisesRegex(buildmod.VerificationError, "unexpected archive entry") as error:
-                            publish(TAG)
+                            buildmod.verify(out, TAG)
                     self.assertIn(name, str(error.exception))
                 finally:
                     path.write_bytes(original)
@@ -594,7 +614,7 @@ class BuildTests(unittest.TestCase):
                 try:
                     with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
                         with self.assertRaisesRegex(buildmod.VerificationError, f"expected mode {expected}") as error:
-                            publish(TAG)
+                            buildmod.verify(out, TAG)
                     self.assertIn(member, str(error.exception))
                 finally:
                     path.write_bytes(original)
@@ -627,7 +647,7 @@ class BuildTests(unittest.TestCase):
                     try:
                         with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
                             with self.assertRaisesRegex(buildmod.VerificationError, "unexpected tar ownership") as error:
-                                publish(TAG)
+                                buildmod.verify(out, TAG)
                         self.assertIn(member, str(error.exception))
                     finally:
                         path.write_bytes(original)
@@ -663,7 +683,7 @@ class BuildTests(unittest.TestCase):
                     try:
                         with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
                             with self.assertRaisesRegex(buildmod.VerificationError, error_fragment) as error:
-                                publish(TAG)
+                                buildmod.verify(out, TAG)
                         if package != UNIFI_NAME:
                             self.assertTrue(str(error.exception).startswith(f"{label}:"))
                     finally:
@@ -709,7 +729,7 @@ class BuildTests(unittest.TestCase):
                     try:
                         with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
                             with self.assertRaisesRegex(buildmod.VerificationError, message) as error:
-                                publish(TAG)
+                                buildmod.verify(out, TAG)
                         self.assertTrue(str(error.exception).startswith(f"{label}:"))
                     finally:
                         path.write_bytes(original)
@@ -734,7 +754,7 @@ class BuildTests(unittest.TestCase):
                     f"{sha256(original)}  provenance.txt", f"{sha256(changed)}  provenance.txt"))
                 with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
                     with self.assertRaisesRegex(buildmod.VerificationError, error):
-                        publish(TAG)
+                        buildmod.verify(out, TAG)
 
     def test_publisher_rejects_unexpected_provenance_records(self):
         out = self.build()
@@ -742,7 +762,8 @@ class BuildTests(unittest.TestCase):
         os.chdir(out.parent)
         provenance = out / "provenance.txt"
         original = provenance.read_bytes()
-        packages = {name: (out / name).read_bytes() for name in sorted(IPK_NAMES | {UNIFI_NAME})}
+        sums = out / "SHA256SUMS"
+        original_sums = sums.read_text()
         digest = b"sha256:" + b"a" * 64
 
         for key, value in (
@@ -754,19 +775,11 @@ class BuildTests(unittest.TestCase):
             with self.subTest(key=key):
                 changed = original + key + b"=" + value + b"\n"
                 provenance.write_bytes(changed)
-                for name, raw in packages.items():
-                    layer, path = ("data.tar.gz", f"{UNIFI_DOC}/provenance.txt") if name == UNIFI_NAME else (
-                        "./data.tar.gz", "./opt/share/licenses/easytier/provenance.txt")
-                    raw = self.change_package_tar(raw, name, layer, lambda data: self.replace_tar_member(
-                        data, path, lambda _: changed))
-                    (out / name).write_bytes(raw)
-                (out / "SHA256SUMS").write_text("".join(
-                    f"{sha256((out / name).read_bytes())}  {name}\n"
-                    for name in sorted(packages.keys() | {"provenance.txt"})))
+                sums.write_text(original_sums.replace(sha256(original), sha256(changed)))
 
                 with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
                     with self.assertRaisesRegex(buildmod.VerificationError, "unexpected provenance") as rejected:
-                        publish(TAG)
+                        buildmod.verify(out, TAG)
                 self.assertIn(key.decode(), str(rejected.exception))
 
     def test_publisher_rejects_noncanonical_ipk_control_with_valid_checksums(self):
@@ -802,7 +815,7 @@ class BuildTests(unittest.TestCase):
                     f"{sha256(original)}  {package.name}", f"{sha256(changed)}  {package.name}"))
                 with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
                     with self.assertRaisesRegex(buildmod.VerificationError, "control metadata does not match") as rejected:
-                        publish(TAG)
+                        buildmod.verify(out, TAG)
                 self.assertIn(package.name, str(rejected.exception))
 
     def test_publisher_rejects_malformed_release_checksums(self):
@@ -827,7 +840,7 @@ class BuildTests(unittest.TestCase):
                 sums.write_bytes(changed)
                 with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
                     with self.assertRaisesRegex(buildmod.VerificationError, error):
-                        publish(TAG)
+                        buildmod.verify(out, TAG)
 
         sums.write_bytes(digest.upper() + b" *" + name + b"\n" + rest)
         buildmod.verify(out, TAG)
@@ -884,7 +897,7 @@ class BuildTests(unittest.TestCase):
                     with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
                         with self.assertRaisesRegex(buildmod.VerificationError,
                                                     f"license digest differs from source: {name}"):
-                            publish(TAG)
+                            buildmod.verify(out, TAG)
                 finally:
                     shutil.rmtree(out)
 
@@ -949,7 +962,7 @@ class BuildTests(unittest.TestCase):
 
         with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
             with self.assertRaisesRegex(buildmod.VerificationError, "config.toml.example differs from source"):
-                publish(TAG)
+                buildmod.verify(out, TAG)
 
     def test_publisher_rejects_mismatched_aarch64_binaries_before_github_calls(self):
         out = self.build()
@@ -977,7 +990,7 @@ class BuildTests(unittest.TestCase):
                     try:
                         with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
                             with self.assertRaisesRegex(buildmod.VerificationError, f"{tool} differs"):
-                                publish(TAG)
+                                buildmod.verify(out, TAG)
                     finally:
                         path.write_bytes(original)
                         sums.write_text(original_sums)
@@ -1001,7 +1014,7 @@ class BuildTests(unittest.TestCase):
                     f"{sha256(original)}  {name}", f"{sha256(changed)}  {name}"))
                 with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
                     with self.assertRaisesRegex(buildmod.VerificationError, "easytier-cli.*ELF"):
-                        publish(TAG)
+                        buildmod.verify(out, TAG)
 
     def test_publisher_rejects_modified_lifecycle_files_with_valid_checksums(self):
         out = self.build()
@@ -1035,7 +1048,7 @@ class BuildTests(unittest.TestCase):
                 try:
                     with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
                         with self.assertRaisesRegex(buildmod.VerificationError, "differs from source") as error:
-                            publish(TAG)
+                            buildmod.verify(out, TAG)
                     self.assertIn(member.removeprefix("./"), str(error.exception))
                 finally:
                     path.write_bytes(original)
@@ -1125,9 +1138,10 @@ class UpstreamDownloadTests(unittest.TestCase):
                     if args[1] == "api":
                         stdout = json.dumps(release) if "/releases/tags/" in args[2] else COMMIT
                     elif args[1:3] == ["release", "download"]:
-                        name = args[args.index("--pattern") + 1]
-                        fetched.append(name)
-                        (dest / name).write_bytes(files[name])
+                        names = [name for flag, name in zip(args, args[1:]) if flag == "--pattern"]
+                        fetched.extend(names)
+                        for name in names:
+                            (dest / name).write_bytes(files[name])
                         stdout = ""
                     else:
                         self.fail(f"unexpected gh command: {args}")

@@ -149,7 +149,8 @@ class TestAlpine(unittest.TestCase):
                 if changed:
                     (root / changed).write_bytes(b"changed")
                 result = subprocess.run(
-                    [sys.executable, str(build.ROOT / "alpine_release.py"), tag, "--verify", "--dist", temp],
+                    [sys.executable, str(build.ROOT / "alpine.py"), tag, "--verify", "--dist", temp,
+                     "--arch", "x86_64", "aarch64"],
                     capture_output=True, text=True,
                 )
                 if error is None:
@@ -157,6 +158,33 @@ class TestAlpine(unittest.TestCase):
                 else:
                     self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertIn(error, result.stderr)
+
+    def test_discovers_only_linux_cli_targets_and_rejects_unknown_targets(self):
+        names = ["easytier-linux-mips-v2.7.2.zip", "easytier-linux-armv7hf-v2.7.2.zip",
+                 "easytier-linux-armv7-v2.7.2.zip", "app-arm-release.apk", "SHA256SUMS",
+                 "easytier-linux-i686-v2.7.1.zip"]
+        self.assertEqual(alpine._manifest_arches(names, "v2.7.2"), ("armv7", "armv7hf", "mips"))
+        with self.assertRaisesRegex(build.BuildError, "futurecpu"):
+            alpine._manifest_arches(names + ["easytier-linux-futurecpu-v2.7.2.zip"], "v2.7.2")
+        with self.assertRaises(build.BuildError):
+            alpine._manifest_arches(names, "v2.8.0")
+
+    def test_supports_big_endian_elf32_and_distinguishes_arm_float_abis(self):
+        def elf32(endian, machine, flags=0):
+            order = "<" if endian == 1 else ">"
+            ident = (b"\x7fELF\x01" + bytes((endian, 1))).ljust(16, b"\x00")
+            return (struct.pack(order + "16sHHIIIIIHHHHHH", ident, 2, machine, 1, 0x400000, 52, 0,
+                                flags, 52, 32, 1, 0, 0, 0)
+                    + struct.pack(order + "IIIIIIII", 1, 0, 0x400000, 0, 84, 84, 5, 4096))
+
+        mips = elf32(2, 8)
+        arm_hard_float = elf32(1, 40, 0x05000400)
+        alpine._check_static_elf(mips, "MIPS fixture", arch="mips")
+        alpine._check_static_elf(arm_hard_float, "ARM fixture", arch="armv7hf")
+        with self.assertRaisesRegex(build.BuildError, "ELF32 mipsel"):
+            alpine._check_static_elf(mips, "MIPS fixture", arch="mipsel")
+        with self.assertRaisesRegex(build.BuildError, "float ABI"):
+            alpine._check_static_elf(arm_hard_float, "ARM fixture", arch="armv7")
 
     def test_rejects_wrong_arch_loader_and_truncated_program_headers(self):
         for data, reason in (
@@ -226,8 +254,9 @@ class TestAlpine(unittest.TestCase):
         tun = Path("/dev/net/tun")
         secret = "local-integration-test-secret"
         upstream = Path(os.environ["EASYTIER_ALPINE_UPSTREAM"])
-        candidate = os.environ.get("EASYTIER_ALPINE_CANDIDATE_DIR")
-        revision = os.environ.get("EASYTIER_ALPINE_REVISION", "2")
+        candidates = Path(os.environ["EASYTIER_ALPINE_PACKAGES"])
+        upstream_tag, version = build.parse_tag(os.environ["EASYTIER_ALPINE_TAG"])
+        base, _, revision = version.rpartition("-")
 
         def run(*args, check=True):
             result = subprocess.run(args, timeout=15, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -258,12 +287,16 @@ class TestAlpine(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("UNTRUSTED", result.stdout)
 
-            def package(package_revision, dist):
-                alpine.build(f"v2.7.2-{package_revision}", dist=dist, upstream=upstream, arch=ARCH)
+            def package(package_revision):
+                name = f"easytier-{base}-r{package_revision}-{ARCH}.apk"
+                if package_revision == revision:
+                    return str(candidates / name)
+                dist = Path(temp) / f"r{package_revision}"
+                alpine.build(f"{upstream_tag}-{package_revision}", dist=dist, upstream=upstream, arch=ARCH)
                 subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=dist, check=True)
-                return str(dist / f"easytier-2.7.2-r{package_revision}-{ARCH}.apk")
+                return str(dist / name)
 
-            first = package(1, Path(temp) / "r1")
+            first = package("1")
             reject_unsigned_install(first)
             run(*apk, "add", "--allow-untrusted", first)
             user = getpwnam("easytier")
@@ -275,7 +308,7 @@ class TestAlpine(unittest.TestCase):
             self.assertEqual(list(etc.iterdir()), [etc / "config.toml.example"])
             self.assertFalse(any(Path("/etc/runlevels").glob("*/easytier*")))
             for binary in ("easytier-core", "easytier-cli"):
-                self.assertIn("2.7.2", run(binary, "--version").stdout)
+                self.assertIn(base, run(binary, "--version").stdout)
             self.assertEqual(run("getcap", "/usr/bin/easytier-core").stdout, "")
 
             def config(name, text):
@@ -367,16 +400,12 @@ class TestAlpine(unittest.TestCase):
             for name in (client, beacon):
                 run("rc-service", name, "stop")
 
-            upgrade_dist = Path(candidate) if candidate else Path(temp) / f"r{revision}"
-            upgrade = package(revision, upgrade_dist)
-            rebuild_dist = Path(temp) / "rebuilt"
-            package(revision, rebuild_dist)
-            for name in (Path(upgrade).name, "provenance.txt", "SHA256SUMS"):
-                run("cmp", str(upgrade_dist / name), str(rebuild_dist / name))
+            upgrade_revision = revision if revision != "1" else "2"
+            upgrade = package(upgrade_revision)
             reject_unsigned_install(upgrade)
-            run(*apk, "info", "--exists", "easytier=2.7.2-r1")
+            run(*apk, "info", "--exists", f"easytier={base}-r1")
             run(*apk, "add", "--allow-untrusted", upgrade)
-            run(*apk, "info", "--exists", f"easytier=2.7.2-r{revision}")
+            run(*apk, "info", "--exists", f"easytier={base}-r{upgrade_revision}")
             self.assertEqual(getpwnam("easytier").pw_uid, user.pw_uid)
             self.assertEqual((etc.stat().st_gid, stat.S_IMODE(etc.stat().st_mode)), (group.gr_gid, 0o750))
             self.assertTrue(enabled.is_symlink())

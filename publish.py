@@ -1,6 +1,6 @@
 """Publish a verified package set, resuming an interrupted draft if needed."""
 
-import hashlib
+import argparse
 import json
 import os
 from pathlib import Path
@@ -8,6 +8,8 @@ import subprocess
 import sys
 import time
 
+import alpine
+import build
 from versions import next_tag, releases
 
 
@@ -86,16 +88,47 @@ def _draft_assets(tag, draft, endpoint):
     return release['assets']
 
 
-def publish(tag):
-    from build import verify
+def _release_assets(tag: str, candidates: Path, apk_arches: tuple[str, ...], metadata: Path):
+    upstream_tag, version = build.parse_tag(tag)
+    _, ipks, deb = build.package_names(tag)
+    alpine._check_arches(apk_arches)
+    apk_version = alpine._apk_version(version)
+    apk_names = {alpine._package_name(apk_version, arch) for arch in apk_arches}
+    variants = {"ipk": set(ipks.values()), "apk": apk_names, "deb": {deb}}
+    assets = {}
+    provenance = {}
+    shared_binaries = None
+    for kind, names in variants.items():
+        directory = candidates / f"packages-{kind}"
+        if kind == "apk":
+            sums = build._verify_artifact_set(directory, names)
+            values = build._verify_provenance((directory / 'provenance.txt').read_bytes(),
+                                              tag=tag, version=apk_version, upstream_tag=upstream_tag, arches=apk_arches)
+        else:
+            sums, values, shared_binaries = build._verify_target(
+                directory, tag, target=kind, shared_binaries=shared_binaries)
+        values['version'] = version
+        for field in provenance.keys() & values.keys():
+            if provenance[field] != values[field]:
+                raise build.VerificationError(f"Package variants disagree on provenance {field}")
+        provenance.update(values)
+        assets.update({name: (directory / name, sums[name]) for name in names})
 
+    build._check_output_dir(metadata)
+    metadata.mkdir(parents=True, exist_ok=True)
+    provenance_path = metadata / 'provenance.txt'
+    provenance_path.write_text(''.join(f'{key}={value}\n' for key, value in sorted(provenance.items())))
+    assets[provenance_path.name] = provenance_path, build._sha256_file(provenance_path)
+    checksums = metadata / 'SHA256SUMS'
+    checksums.write_text(''.join(f'{digest}  {name}\n' for name, (_, digest) in sorted(assets.items())))
+    assets[checksums.name] = checksums, build._sha256_file(checksums)
+    return assets
+
+
+def publish(tag, candidates, apk_arches):
     directory = Path('dist')
-    verify(directory, tag)
-    files = sorted(directory.iterdir())
-    expected = {}
-    for path in files:
-        with path.open('rb') as stream:
-            expected[path.name] = 'sha256:' + hashlib.file_digest(stream, 'sha256').hexdigest()
+    assets = _release_assets(tag, candidates, apk_arches, directory)
+    expected = {name: f'sha256:{digest}' for name, (_, digest) in assets.items()}
 
     draft = draft_for(tag, releases())
     target = os.environ['GITHUB_SHA']
@@ -109,7 +142,7 @@ def publish(tag):
         _wait_for_draft(tag, draft)
     endpoint = f'{RELEASES_ENDPOINT}/{draft}'
     uploaded = _uploaded_assets(expected, _draft_assets(tag, draft, endpoint))
-    missing = [path for path in files if path.name not in uploaded]
+    missing = [assets[name][0] for name in sorted(expected.keys() - uploaded)]
     if missing:
         subprocess.run(['gh', 'release', 'upload', tag, *missing], check=True)
     if draft_for(tag, releases()) != draft:
@@ -121,4 +154,12 @@ def publish(tag):
 
 
 if __name__ == '__main__':
-    publish(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('tag')
+    parser.add_argument('--candidates', required=True, type=Path)
+    parser.add_argument('--apk-arches', required=True, nargs='+')
+    args = parser.parse_args()
+    try:
+        publish(args.tag, args.candidates, tuple(args.apk_arches))
+    except (ValueError, build.BuildError, build.VerificationError, OSError) as exc:
+        sys.exit(f'Publication failed: {exc}')

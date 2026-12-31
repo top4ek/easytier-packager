@@ -10,6 +10,7 @@ As a router administrator I want verified, offline-installable packages for the 
    Fail on API errors and serialize publishers.
 2. Verify upstream ZIP digests and ELF targets, then package only core and cli with license notices and source provenance.
    Publish three Entware IPKs (mipsel-3.4, mips-3.4, aarch64-3.10) and a native ARM64 DEB for compatible UniFi OS Cloud Gateways.
+   Build unsigned APKs without compiling for each official Linux CLI ZIP in the selected release, not Android APKs. Document which packages stock Alpine can install.
 3. Provide a single example, never active credentials or public peers.
    Use /opt/etc/easytier/config.toml on Entware and /data/easytier/config.toml on UniFi.
    Start only at the administrator's request or on an explicitly enabled boot; check TUN and configuration before starting.
@@ -19,7 +20,7 @@ As a router administrator I want verified, offline-installable packages for the 
    Provide offline recovery of the installed UniFi version and boot policy after a firmware upgrade when the required storage and boot trigger survive.
    Recover only a genuinely missing package, without network access or polling; never automatically roll back an installed package.
    Record recovery failures in the local journal without leaking config or secrets. No external notifications or required controller credentials.
-4. Test through public interfaces without QEMU. Verify the three IPKs, one ARM64 DEB, provenance and SHA256SUMS before touching a draft; inspect the DEB without installing it or executing package scripts in the publisher.
+4. Test through public interfaces without QEMU. Use one build job per format (IPK, APK, DEB); require all three before drafting the release. Verify the exact set, package checksums and common upstream provenance; inspect the DEB without installing it or executing package scripts in the publisher.
    Reuse a matching interrupted draft without replacing published assets. Wait at most 60 seconds for a newly created draft to become visible rather than creating a duplicate.
    Keep the daily schedule and manual rebuild. Pin actions and give only the publisher write access. On `main`, publish the complete verified set when a release tag is selected; never publish from a pull request.
 

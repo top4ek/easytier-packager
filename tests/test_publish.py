@@ -51,7 +51,9 @@ class PublishWorkflow(unittest.TestCase):
         self.assets = [dict(name=name, digest='sha256:' + hashlib.sha256(contents).hexdigest(),
                             state='uploaded') for name, contents in self.files.items()]
         self.enterContext(patch.dict(os.environ, GITHUB_SHA=self.sha))
-        self.verify = self.enterContext(patch('build.verify'))
+        paths = {name: (Path('dist') / name, hashlib.sha256(contents).hexdigest())
+                 for name, contents in self.files.items()}
+        self.verify = self.enterContext(patch('publish._release_assets', return_value=paths))
         self.time = self.enterContext(patch('publish.time', create=True))
         self.now = 0
         self.time.monotonic.side_effect = lambda: self.now
@@ -66,7 +68,7 @@ class PublishWorkflow(unittest.TestCase):
         self.now += seconds
 
     def run_gh(self, args, **kwargs):
-        self.verify.assert_called_with(Path('dist'), self.tag)
+        self.verify.assert_called_with(self.tag, Path('candidates'), ('x86_64',), Path('dist'))
         if args[1:3] == ['api', self.endpoint + '?per_page=100']:
             self.operations.append('list')
             self.reads.append((self.now, kwargs.get('timeout')))
@@ -105,11 +107,14 @@ class PublishWorkflow(unittest.TestCase):
     def detail(self, assets, **changes):
         return {**self.draft, 'assets': assets, **changes}
 
+    def publish(self):
+        publish(self.tag, Path('candidates'), ('x86_64',))
+
     def test_waits_for_draft_without_retrying_create(self):
         self.lists = [[self.previous]] * 4 + [self.visible()] * 2
         self.details = [self.detail([]), self.detail(self.assets)]
 
-        publish(self.tag)
+        self.publish()
 
         self.assertEqual(self.reads[:5], [(0, None), (0, 60), (1, 59), (3, 57), (7, 53)])
         self.assertEqual(self.operations, [
@@ -122,7 +127,7 @@ class PublishWorkflow(unittest.TestCase):
         self.lists = [[self.previous], self.visible(), self.visible()]
         self.details = [self.detail([]), self.detail(self.assets)]
 
-        publish(self.tag)
+        self.publish()
 
         self.time.sleep.assert_not_called()
         self.assertEqual(self.operations.count('create'), 1)
@@ -132,7 +137,7 @@ class PublishWorkflow(unittest.TestCase):
         self.lists = [self.visible()] * 2
         self.details = [self.detail(self.assets[:1]), self.detail(self.assets)]
 
-        publish(self.tag)
+        self.publish()
 
         self.time.sleep.assert_not_called()
         self.assertEqual(self.operations, [
@@ -145,7 +150,7 @@ class PublishWorkflow(unittest.TestCase):
         self.details = [self.detail(self.assets[:1]), self.detail(self.assets)]
 
         with self.assertRaisesRegex(ValueError, 'prerelease'):
-            publish(self.tag)
+            self.publish()
 
         self.assertEqual(self.operations, ['list'])
 
@@ -154,14 +159,14 @@ class PublishWorkflow(unittest.TestCase):
         self.details = [self.detail([], prerelease=True), self.detail(self.assets)]
 
         with self.assertRaisesRegex(ValueError, 'prerelease'):
-            publish(self.tag)
+            self.publish()
 
         self.assertEqual(self.operations, ['list', 'get'])
 
     def test_permanent_absence_stops_at_deadline_then_next_run_resumes(self):
         self.lists = [[self.previous]] * 11
         with self.assertRaisesRegex(RuntimeError, r'v2\.7\.2-2 .*60\.0s.*rerun'):
-            publish(self.tag)
+            self.publish()
 
         self.assertEqual(self.now, 60)
         self.assertEqual([at for at, _ in self.reads[1:]], [0, 1, 3, 7, 15, 23, 31, 39, 47, 55])
@@ -170,7 +175,7 @@ class PublishWorkflow(unittest.TestCase):
 
         self.lists = [self.visible()] * 2
         self.details = [self.detail(self.assets), self.detail(self.assets)]
-        publish(self.tag)
+        self.publish()
         self.assertEqual(self.operations[-5:], ['list', 'get', 'list', 'get', 'publish'])
 
     def test_blocking_read_gets_only_remaining_budget(self):
@@ -181,7 +186,7 @@ class PublishWorkflow(unittest.TestCase):
 
         self.lists = [[self.previous], [self.previous], block]
         with self.assertRaisesRegex(RuntimeError, r'60\.0s.*rerun'):
-            publish(self.tag)
+            self.publish()
         self.assertEqual(self.operations, ['list', 'create', 'list', 'list'])
 
     def test_ineligible_or_failed_read_is_not_visibility_lag(self):
@@ -203,7 +208,7 @@ class PublishWorkflow(unittest.TestCase):
                 self.lists = [[self.previous], [self.previous, *result]
                               if isinstance(result, list) else result]
                 with self.assertRaisesRegex(error, message):
-                    publish(self.tag)
+                    self.publish()
                 self.assertEqual(self.operations, ['list', 'create', 'list'])
         self.time.sleep.assert_not_called()
 
@@ -211,7 +216,7 @@ class PublishWorkflow(unittest.TestCase):
         self.lists = [self.visible(), [self.previous, dict(self.draft, id=18)]]
         self.details = [self.detail([])]
         with self.assertRaisesRegex(ValueError, 'Draft changed during upload'):
-            publish(self.tag)
+            self.publish()
         self.assertEqual(self.operations[-1], 'list')
         self.assertNotIn('publish', self.operations)
 
@@ -219,7 +224,7 @@ class PublishWorkflow(unittest.TestCase):
         self.lists = [self.visible()] * 2
         self.details = [self.detail(self.assets), self.detail(self.assets, id=18)]
         with self.assertRaisesRegex(ValueError, 'Draft changed'):
-            publish(self.tag)
+            self.publish()
         self.assertEqual(self.operations, ['list', 'get', 'list', 'get'])
 
     def test_prerelease_detail_after_upload_blocks_publication(self):
@@ -227,7 +232,7 @@ class PublishWorkflow(unittest.TestCase):
         self.details = [self.detail(self.assets[:1]), self.detail(self.assets, prerelease=True)]
 
         with self.assertRaisesRegex(ValueError, 'prerelease'):
-            publish(self.tag)
+            self.publish()
 
         self.assertEqual(self.operations, [
             'list', 'get', ('upload', self.tag, Path('dist/router.ipk')), 'list', 'get',
@@ -237,7 +242,7 @@ class PublishWorkflow(unittest.TestCase):
         self.lists = [self.visible()]
         self.details = [self.detail([dict(self.assets[0], digest='sha256:wrong')])]
         with self.assertRaisesRegex(ValueError, 'assets do not match'):
-            publish(self.tag)
+            self.publish()
         self.assertEqual(self.operations, ['list', 'get'])
 
     def test_refuses_to_publish_unverified_asset_sets(self):
@@ -250,7 +255,7 @@ class PublishWorkflow(unittest.TestCase):
                 self.lists = [self.visible()] * 2
                 self.details = [self.detail([first]), self.detail(assets)]
                 with self.assertRaisesRegex(ValueError, 'assets do not match'):
-                    publish(self.tag)
+                    self.publish()
                 self.assertEqual(self.operations, [
                     'list', 'get', ('upload', self.tag, Path('dist/router.ipk')), 'list', 'get',
                 ])
@@ -258,5 +263,5 @@ class PublishWorkflow(unittest.TestCase):
     def test_invalid_build_never_reaches_github(self):
         self.verify.side_effect = ValueError('Invalid build')
         with self.assertRaisesRegex(ValueError, 'Invalid build'):
-            publish(self.tag)
+            self.publish()
         self.cli.assert_not_called()
