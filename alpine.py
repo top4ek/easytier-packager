@@ -12,17 +12,17 @@ from pathlib import Path
 
 import build as router
 
-ARCH = "x86_64"
+_ELF_MACHINES = {"x86_64": 62, "aarch64": 183}
 _ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
 _PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")
 
 
-def _check_static_elf(data: bytes, label: str) -> None:
+def _check_static_elf(data: bytes, label: str, *, arch: str) -> None:
     if len(data) < _ELF_HEADER.size:
         raise router.BuildError(f"{label}: truncated ELF header")
     ident, kind, machine, version, entry, phoff, _, _, ehsize, phsize, phnum, *_ = _ELF_HEADER.unpack_from(data)
-    if ident[:7] != b"\x7fELF\x02\x01\x01" or machine != 62:
-        raise router.BuildError(f"{label}: expected a little-endian ELF64 x86_64 binary")
+    if ident[:7] != b"\x7fELF\x02\x01\x01" or machine != _ELF_MACHINES[arch]:
+        raise router.BuildError(f"{label}: expected a little-endian ELF64 {arch} binary")
     if (kind not in (2, 3) or version != 1 or ehsize != _ELF_HEADER.size
             or phoff < ehsize or phsize != _PROGRAM_HEADER.size or not phnum
             or phoff + phsize * phnum > len(data)):
@@ -60,7 +60,9 @@ def _write_payload(payload: Path, files: dict[str, tuple[bytes, int]]) -> None:
         Path(directory).chmod(0o755)
 
 
-def build(tag: str, *, dist: Path, upstream: Path | None = None) -> Path:
+def build(tag: str, *, dist: Path, upstream: Path | None = None, arch: str = "x86_64") -> Path:
+    if arch not in _ELF_MACHINES:
+        raise router.BuildError(f"unsupported Alpine architecture: {arch!r}")
     upstream_tag, version = router.parse_tag(tag)
     base, revision = version.rsplit("-", 1)
     apk_version = f"{base}-r{revision}"
@@ -71,12 +73,12 @@ def build(tag: str, *, dist: Path, upstream: Path | None = None) -> Path:
     with tempfile.TemporaryDirectory(prefix="easytier-apk-") as temp:
         work = Path(temp)
         if upstream is None:
-            upstream = router.download_upstream(upstream_tag, work / "upstream", arches=(ARCH,))
+            upstream = router.download_upstream(upstream_tag, work / "upstream", arches=(arch,))
         sums_path = upstream / "SHA256SUMS"
-        asset = f"easytier-linux-{ARCH}-{upstream_tag}.zip"
+        asset = f"easytier-linux-{arch}-{upstream_tag}.zip"
         binaries, digest = router._read_upstream_archive(upstream, asset, router._read_sha256sums(sums_path))
         for tool, data in binaries.items():
-            _check_static_elf(data, f"{asset}:{tool}")
+            _check_static_elf(data, f"{asset}:{tool}", arch=arch)
 
         commit = (upstream / "UPSTREAM_COMMIT").read_text().strip()
         if not re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -99,10 +101,10 @@ def build(tag: str, *, dist: Path, upstream: Path | None = None) -> Path:
 
         stage = work / "stage"
         stage.mkdir()
-        package = stage / f"easytier-{apk_version}-{ARCH}.apk"
+        package = stage / f"easytier-{apk_version}-{arch}.apk"
         install_script = router.ROOT / "alpine/easytier.post-install"
         _apk("mkpkg", "--xattrs=no", "-F", str(payload), "-o", str(package),
-             "-I", "name:easytier", "-I", f"version:{apk_version}", "-I", f"arch:{ARCH}",
+             "-I", "name:easytier", "-I", f"version:{apk_version}", "-I", f"arch:{arch}",
              "-I", "description:EasyTier mesh VPN core and CLI", "-I", "license:LGPL-3.0-only",
              "-I", f"url:https://github.com/{router.UPSTREAM_REPO}",
              "-I", "depends:busybox openrc>=0.63.2 python3",
@@ -120,11 +122,12 @@ def build(tag: str, *, dist: Path, upstream: Path | None = None) -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag", help="packager tag (for example v2.7.2-1)")
+    parser.add_argument("--arch", choices=_ELF_MACHINES, default="x86_64", help="target architecture (default: x86_64)")
     parser.add_argument("--dist", type=Path, required=True, help="fresh output directory")
     parser.add_argument("--upstream", type=Path, help="trusted local upstream assets and commit for an offline build")
     args = parser.parse_args()
     try:
-        print(build(args.tag, dist=args.dist, upstream=args.upstream))
+        print(build(args.tag, dist=args.dist, upstream=args.upstream, arch=args.arch))
     except (router.BuildError, OSError, UnicodeError) as exc:
         print(f"Alpine build failed: {exc}", file=sys.stderr)
         return 1

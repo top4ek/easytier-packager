@@ -1,5 +1,6 @@
 import hashlib
 import os
+import platform
 import shutil
 import signal
 import stat
@@ -17,7 +18,9 @@ import alpine
 import build
 
 TAG = "v2.7.2-1"
-ASSET = "easytier-linux-x86_64-v2.7.2.zip"
+ARCH = platform.machine()
+MACHINE = {"x86_64": 62, "aarch64": 183}
+ASSET = f"easytier-linux-{ARCH}-v2.7.2.zip"
 
 
 def executable(*, machine=62, segment=1):
@@ -28,13 +31,13 @@ def executable(*, machine=62, segment=1):
     return header + program
 
 
-def fixture_upstream(root):
+def fixture_upstream(root, *, machine):
     upstream = root / "upstream"
     upstream.mkdir()
     archive = upstream / ASSET
     with zipfile.ZipFile(archive, "w") as zf:
         for name in ("easytier-core", "easytier-cli"):
-            zf.writestr(f"easytier-v2.7.2/{name}", executable())
+            zf.writestr(f"easytier-v2.7.2/{name}", executable(machine=machine))
     (upstream / "UPSTREAM_COMMIT").write_text("a" * 40 + "\n")
     (upstream / "SHA256SUMS").write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {ASSET}\n")
     return upstream
@@ -50,22 +53,22 @@ class TestAlpine(unittest.TestCase):
             (executable(segment=0), "entry point"),
         ):
             with self.subTest(reason=reason), self.assertRaisesRegex(build.BuildError, reason):
-                alpine._check_static_elf(data, "fixture")
+                alpine._check_static_elf(data, "fixture", arch="x86_64")
 
     @unittest.skipUnless(os.geteuid() == 0 and shutil.which("apk"), "requires root and Alpine apk-tools 3")
     def test_reproducible_package_and_invalid_upstream(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            upstream = fixture_upstream(root)
+            upstream = fixture_upstream(root, machine=MACHINE[ARCH])
             archive = upstream / ASSET
 
-            first = alpine.build(TAG, dist=root / "first", upstream=upstream)
+            first = alpine.build(TAG, dist=root / "first", upstream=upstream, arch=ARCH)
             old_umask = os.umask(0o077)
             try:
-                second = alpine.build(TAG, dist=root / "second", upstream=upstream)
+                second = alpine.build(TAG, dist=root / "second", upstream=upstream, arch=ARCH)
             finally:
                 os.umask(old_umask)
-            name = "easytier-2.7.2-r1-x86_64.apk"
+            name = f"easytier-2.7.2-r1-{ARCH}.apk"
             for artifact in (name, "provenance.txt", "SHA256SUMS"):
                 self.assertEqual((first / artifact).read_bytes(), (second / artifact).read_bytes())
 
@@ -73,7 +76,7 @@ class TestAlpine(unittest.TestCase):
             extract.mkdir()
             subprocess.run(["apk", "extract", "--allow-untrusted", str(first / name)], cwd=extract, check=True)
             self.assertEqual((extract / "usr/bin/easytier-core").stat().st_mode & 0o777, 0o755)
-            self.assertEqual((extract / "usr/bin/easytier-cli").read_bytes(), executable())
+            self.assertEqual((extract / "usr/bin/easytier-cli").read_bytes(), executable(machine=MACHINE[ARCH]))
             self.assertEqual((extract / "etc/easytier/config.toml.example").read_bytes(),
                              (build.ROOT / "config.toml.example").read_bytes())
             self.assertFalse((extract / "etc/easytier/config.toml").exists())
@@ -86,7 +89,18 @@ class TestAlpine(unittest.TestCase):
             archive.write_bytes(b"corrupt")
             rejected = root / "rejected"
             with self.assertRaisesRegex(build.BuildError, "checksum mismatch"):
-                alpine.build(TAG, dist=rejected, upstream=upstream)
+                alpine.build(TAG, dist=rejected, upstream=upstream, arch=ARCH)
+            self.assertFalse(rejected.exists())
+
+    @unittest.skipUnless(os.geteuid() == 0 and shutil.which("apk"), "requires root and Alpine apk-tools 3")
+    def test_rejects_mislabeled_upstream_archive(self):
+        wrong_machine = next(machine for arch, machine in MACHINE.items() if arch != ARCH)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            upstream = fixture_upstream(root, machine=wrong_machine)
+            rejected = root / "rejected"
+            with self.assertRaisesRegex(build.BuildError, f"ELF64 {ARCH}"):
+                alpine.build(TAG, dist=rejected, upstream=upstream, arch=ARCH)
             self.assertFalse(rejected.exists())
 
     @unittest.skipUnless(os.environ.get("EASYTIER_ALPINE_UPSTREAM"), "requires a disposable Alpine OpenRC container")
@@ -125,9 +139,9 @@ class TestAlpine(unittest.TestCase):
             apk = ("apk", "--network=no")
 
             def package(revision, dist):
-                alpine.build(f"v2.7.2-{revision}", dist=dist, upstream=upstream)
+                alpine.build(f"v2.7.2-{revision}", dist=dist, upstream=upstream, arch=ARCH)
                 subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=dist, check=True)
-                return str(dist / f"easytier-2.7.2-r{revision}-x86_64.apk")
+                return str(dist / f"easytier-2.7.2-r{revision}-{ARCH}.apk")
 
             first = package(1, Path(temp) / "r1")
             untrusted = run(*apk, "add", first, check=False)
