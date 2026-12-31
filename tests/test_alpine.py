@@ -251,7 +251,12 @@ class TestAlpine(unittest.TestCase):
                 run("rc-service", name, "stop")
 
             upgrade_dist = Path(candidate) if candidate else Path(temp) / f"r{revision}"
-            run(*apk, "add", "--allow-untrusted", package(revision, upgrade_dist))
+            upgrade = package(revision, upgrade_dist)
+            rebuild_dist = Path(temp) / "rebuilt"
+            package(revision, rebuild_dist)
+            for name in (Path(upgrade).name, "provenance.txt", "SHA256SUMS"):
+                run("cmp", str(upgrade_dist / name), str(rebuild_dist / name))
+            run(*apk, "add", "--allow-untrusted", upgrade)
             run(*apk, "info", "--exists", f"easytier=2.7.2-r{revision}")
             self.assertEqual(getpwnam("easytier").pw_uid, user.pw_uid)
             self.assertEqual((etc.stat().st_gid, stat.S_IMODE(etc.stat().st_mode)), (group.gr_gid, 0o750))
