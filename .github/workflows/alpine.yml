@@ -3,6 +3,12 @@ name: Alpine APK
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      revision:
+        description: EasyTier v2.7.2 packaging revision (2 or newer, digits only)
+        type: string
+        required: true
+        default: '2'
 
 permissions:
   contents: read
@@ -10,6 +16,8 @@ permissions:
 jobs:
   alpine:
     runs-on: ${{ matrix.runner }}
+    env:
+      EASYTIER_ALPINE_REVISION: ${{ github.event_name == 'pull_request' && '2' || inputs.revision }}
     strategy:
       fail-fast: false
       matrix:
@@ -19,6 +27,12 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     steps:
+      - name: Validate candidate revision
+        run: |
+          if [[ ! "$EASYTIER_ALPINE_REVISION" =~ ^([2-9]|[1-9][0-9]+)$ ]]; then
+            echo "Revision must be an integer of at least 2 without leading zeros" >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -42,6 +56,7 @@ jobs:
           docker run --rm --init --network none --cap-add NET_ADMIN --device /dev/net/tun:/tmp/host-tun \
             -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/alpine-output:/output" -w /repo \
             -e PYTHONDONTWRITEBYTECODE=1 -e EASYTIER_ALPINE_UPSTREAM=/repo/alpine-test-upstream \
+            -e EASYTIER_ALPINE_REVISION \
             -e EASYTIER_ALPINE_CANDIDATE_DIR=/output/candidate easytier-alpine-test sh -ec '
               mkdir -p /run/openrc
               echo sysinit >/run/openrc/softlevel
