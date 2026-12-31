@@ -19,6 +19,8 @@ This build writes only `easytier-<version>-r<revision>-<arch>.apk`, `provenance.
 
 To download a CI build without publishing a release, run **Alpine APK** from Actions on the repository's `main` branch, then download and extract `easytier-alpine-x86_64` or `easytier-alpine-aarch64` for the target returned by `apk --print-arch`. Each artifact contains the exact `2.7.2-r2` APK tested as an offline upgrade on its native architecture, plus `provenance.txt` and `SHA256SUMS`. Pull requests also run this check; use a trusted `main` run for installation, not an unreviewed PR. The artifacts expire after seven days.
 
+CI also signs a copy in a separate offline Alpine container using a temporary key. It checks that installation fails before the public key is trusted and succeeds afterwards without `--allow-untrusted`. Neither key nor the signed copy leaves that container; the downloadable APK is still unsigned.
+
 ## Install offline and activate explicitly
 
 No signing key is needed for manual installation. Transfer all three output files from a build you trust. A checksum detects corruption, but does not authenticate a download: never use `--allow-untrusted` for an APK from an unverified source. Run these commands as root, from the output directory:
