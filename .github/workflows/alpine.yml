@@ -63,10 +63,15 @@ jobs:
               printf "auto lo\niface lo inet loopback\n" >/etc/network/interfaces
               exec python3 -m unittest discover -s tests -p test_alpine.py -v
             '
-      - name: Test offline APK installation with a trusted key
+      - name: Test offline APK installation and upgrade with a trusted key
+        env:
+          ALPINE_ARCH: ${{ matrix.arch }}
         run: |
           docker run --rm --network none \
-            -v "$RUNNER_TEMP/alpine-output/candidate:/candidate:ro" easytier-alpine-test sh -ec '
+            -v "$PWD:/repo:ro" \
+            -v "$RUNNER_TEMP/alpine-output/candidate:/candidate:ro" \
+            -e ALPINE_ARCH -e EASYTIER_ALPINE_REVISION \
+            -e PYTHONDONTWRITEBYTECODE=1 easytier-alpine-test sh -ec '
               cd /candidate
               sha256sum -c SHA256SUMS
               set -- ./*.apk
@@ -86,6 +91,24 @@ jobs:
               apk --network=no add /tmp/easytier.apk
               easytier-core --version
               easytier-cli --version
+              apk --network=no del easytier
+
+              python3 /repo/alpine.py v2.7.2-1 --arch "$ALPINE_ARCH" \
+                --upstream /repo/alpine-test-upstream --dist /tmp/r1
+              baseline="/tmp/r1/easytier-2.7.2-r1-$ALPINE_ARCH.apk"
+              apk adbsign --allow-untrusted --sign-key /tmp/ci-signing-key.pem "$baseline"
+              apk --network=no add "$baseline"
+              apk info --exists easytier=2.7.2-r1
+
+              if apk --network=no add "$1" >/tmp/unsigned-upgrade.log 2>&1; then
+                echo "APK upgrade unexpectedly succeeded with an unsigned candidate" >&2
+                exit 1
+              fi
+              cat /tmp/unsigned-upgrade.log
+              grep -q UNTRUSTED /tmp/unsigned-upgrade.log
+              apk info --exists easytier=2.7.2-r1
+              apk --network=no add /tmp/easytier.apk
+              apk info --exists "easytier=2.7.2-r$EASYTIER_ALPINE_REVISION"
             '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
