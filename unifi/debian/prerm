@@ -6,6 +6,10 @@ set -eu
 if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
     systemctl stop easytier.service
     systemctl --no-reload disable easytier.service
+    systemctl stop easytierboot.target etc-systemd-system-easytierboot.target.wants.mount
 else
     systemctl --root="${DPKG_ROOT:-/}" disable easytier.service
+fi
+if [ -z "${DPKG_ROOT:-}" ]; then
+    /usr/lib/easytier-unifi/recovery-cache remove
 fi

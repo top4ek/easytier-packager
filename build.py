@@ -44,12 +44,19 @@ UNIFI_PACKAGE_NAME = "easytier-unifi"
 UNIFI_DEB_ARCH = "arm64"
 UNIFI_DOC = f"usr/share/doc/{UNIFI_PACKAGE_NAME}"
 UNIFI_UNIT = "usr/lib/systemd/system/easytier.service"
+_UNIFI_BOOT_TARGET = "easytierboot.target"
+_UNIFI_POLICY_MOUNT = "etc-systemd-system-easytierboot.target.wants.mount"
 UNIFI_BINARIES = ("usr/bin/easytier-core", "usr/bin/easytier-cli")
 _UNIFI_CHECK = "usr/lib/easytier-unifi/check-config"
+_UNIFI_CACHE = "usr/lib/easytier-unifi/recovery-cache"
+_UNIFI_RECOVERY_CONTROL = "usr/lib/easytier-unifi/recovery-control"
+_UNIFI_RECOVERY_FILES = "usr/lib/easytier-unifi/recovery-files"
 _UNIFI_SCRIPTS = ("postinst", "prerm", "postrm")
 _UNIFI_SOURCES = {
     UNIFI_UNIT: "easytier.service",
+    **{f"usr/lib/systemd/system/{unit}": unit for unit in (_UNIFI_BOOT_TARGET, _UNIFI_POLICY_MOUNT)},
     _UNIFI_CHECK: "check-config",
+    _UNIFI_CACHE: "recovery-cache",
     **{f"DEBIAN/{name}": name for name in _UNIFI_SCRIPTS},
 }
 _UNIFI_CONTROL_MODES = {"control": 0o644, **dict.fromkeys(_UNIFI_SCRIPTS, 0o755)}
@@ -62,7 +69,11 @@ _LICENSE_INPUTS = {
 UNIFI_FILE_MODES = {
     **dict.fromkeys(UNIFI_BINARIES, 0o755),
     UNIFI_UNIT: 0o644,
+    **{f"usr/lib/systemd/system/{unit}": 0o644 for unit in (_UNIFI_BOOT_TARGET, _UNIFI_POLICY_MOUNT)},
     _UNIFI_CHECK: 0o755,
+    _UNIFI_CACHE: 0o755,
+    _UNIFI_RECOVERY_CONTROL: 0o644,
+    _UNIFI_RECOVERY_FILES: 0o644,
     **{f"{UNIFI_DOC}/{name}": 0o644 for name in (*_LICENSE_INPUTS, "config.toml.example", "provenance.txt")},
 }
 
@@ -480,10 +491,21 @@ def _unifi_control(version: str) -> bytes:
     ).encode()
 
 
+def _unifi_recovery_manifest(files: dict[str, bytes]) -> bytes:
+    modes = {**UNIFI_FILE_MODES, **{f"DEBIAN/{name}": mode for name, mode in _UNIFI_CONTROL_MODES.items()}}
+    return "".join(
+        f"{modes[name]:04o}  {_sha256(data)}  {name}\n"
+        for name, data in sorted(files.items()) if name != _UNIFI_RECOVERY_FILES
+    ).encode()
+
+
 def _make_unifi(output: Path, version: str, files: dict[str, bytes]) -> None:
     with tempfile.TemporaryDirectory(prefix="unifi-deb-") as work:
         tree = Path(work)
-        for name, data in {"DEBIAN/control": _unifi_control(version), **files}.items():
+        control = _unifi_control(version)
+        files = {"DEBIAN/control": control, **files, _UNIFI_RECOVERY_CONTROL: control}
+        files[_UNIFI_RECOVERY_FILES] = _unifi_recovery_manifest(files)
+        for name, data in files.items():
             path = tree / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
@@ -893,6 +915,12 @@ def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
         path = f"{UNIFI_DOC}/{name}"
         if f"sha256:{_sha256(unifi[path])}" != values[f"license.{name}"]:
             raise VerificationError(f"{unifi_name}: license digest mismatch: {path}")
+    if unifi[_UNIFI_RECOVERY_CONTROL] != control["control"]:
+        raise VerificationError(f"{unifi_name}: recovery control metadata mismatch")
+    if unifi[_UNIFI_RECOVERY_FILES] != _unifi_recovery_manifest({
+        **unifi, **{f"DEBIAN/{name}": data for name, data in control.items()},
+    }):
+        raise VerificationError(f"{unifi_name}: recovery file manifest mismatch")
 
 
 def main(argv: list[str] | None = None) -> int:

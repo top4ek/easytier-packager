@@ -82,6 +82,9 @@ class BuildTests(unittest.TestCase):
             "entware/control/postinst", "entware/control/prerm",
             "unifi/debian/easytier.service",
             "unifi/debian/check-config",
+            "unifi/debian/recovery-cache",
+            "unifi/debian/easytierboot.target",
+            "unifi/debian/etc-systemd-system-easytierboot.target.wants.mount",
             "unifi/debian/postinst", "unifi/debian/prerm", "unifi/debian/postrm",
         ):
             target = self.root / path
@@ -245,6 +248,9 @@ class BuildTests(unittest.TestCase):
         expected = {
             UNIFI_UNIT: (self.root / "unifi/debian/easytier.service").read_bytes(),
             UNIFI_CHECK: (self.root / "unifi/debian/check-config").read_bytes(),
+            "./usr/lib/easytier-unifi/recovery-cache": (self.root / "unifi/debian/recovery-cache").read_bytes(),
+            **{f"./usr/lib/systemd/system/{unit}": (self.root / "unifi/debian" / unit).read_bytes()
+               for unit in ("easytierboot.target", "etc-systemd-system-easytierboot.target.wants.mount")},
             "./usr/bin/easytier-core": self.binaries["aarch64"]["core"],
             "./usr/bin/easytier-cli": self.binaries["aarch64"]["cli"],
             f"{UNIFI_DOC}/config.toml.example": self.example,
@@ -258,16 +264,21 @@ class BuildTests(unittest.TestCase):
             files = {}
             for entry in archive:
                 self.assertEqual((entry.uid, entry.gid), (0, 0), entry.name)
-                executable = entry.isdir() or entry.name.startswith("./usr/bin/") or entry.name == UNIFI_CHECK
+                executable = (entry.isdir() or entry.name.startswith("./usr/bin/") or
+                              entry.name in (UNIFI_CHECK, "./usr/lib/easytier-unifi/recovery-cache"))
                 mode = 0o755 if executable else 0o644
                 self.assertEqual(entry.mode, mode, entry.name)
                 if not entry.isdir():
                     self.assertTrue(entry.isfile(), entry.name)
                     files[entry.name] = archive.extractfile(entry).read()
+            manifest = files.pop("./usr/lib/easytier-unifi/recovery-files")
+            recovery_control = files.pop("./usr/lib/easytier-unifi/recovery-control")
             self.assertEqual(files, expected)
         control = self.tmp / "control"
         subprocess.run(["dpkg-deb", "-e", package, control], check=True)
         self.assertEqual({p.name for p in control.iterdir()}, {"control", "postinst", "prerm", "postrm"})
+        self.assertEqual(recovery_control, (control / "control").read_bytes())
+        self.assertIn(f"0755  {sha256(expected['./usr/bin/easytier-core'])}  usr/bin/easytier-core\n".encode(), manifest)
         for name in ("postinst", "prerm", "postrm"):
             self.assertEqual(stat.S_IMODE((control / name).stat().st_mode), 0o755, name)
         fields = dict(line.split(": ", 1) for line in (control / "control").read_text().splitlines())

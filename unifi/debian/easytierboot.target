@@ -1,0 +1,4 @@
+[Unit]
+Description=EasyTier persistent boot policy
+Requires=etc-systemd-system-easytierboot.target.wants.mount
+After=etc-systemd-system-easytierboot.target.wants.mount

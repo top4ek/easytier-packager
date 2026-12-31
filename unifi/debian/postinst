@@ -3,20 +3,28 @@ set -eu
 
 case "$1" in
     configure)
-        # Do not contact the host service manager for an offline image.
-        if [ -n "${DPKG_ROOT:-}" ] || [ ! -d /run/systemd/system ]; then
-            exit 0
+        [ -z "${DPKG_ROOT:-}" ] || exit 0
+        /usr/lib/easytier-unifi/recovery-cache prepare
+        # An offline install still prepares recovery, without contacting systemd.
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload
+            systemctl start etc-systemd-system-easytierboot.target.wants.mount
+            legacy=/etc/systemd/system/multi-user.target.wants/easytier.service
+            if [ -L "$legacy" ]; then
+                systemctl enable easytier.service
+                rm -f -- "$legacy"
+            fi
+            if [ -n "${2:-}" ]; then
+                state=$(systemctl show --property=ActiveState --value easytier.service)
+                case "$state" in
+                    active|reloading)
+                        # Validate the new binary without stopping the old process first.
+                        /usr/lib/easytier-unifi/check-config
+                        systemctl try-restart easytier.service
+                        ;;
+                esac
+            fi
         fi
-        systemctl daemon-reload
-        # No previously configured version means no service to restart.
-        [ -n "${2:-}" ] || exit 0
-        state=$(systemctl show --property=ActiveState --value easytier.service)
-        case "$state" in
-            active|reloading)
-                # Validate the new binary without stopping the old process first.
-                /usr/lib/easytier-unifi/check-config
-                systemctl try-restart easytier.service
-                ;;
-        esac
+        /usr/lib/easytier-unifi/recovery-cache refresh
         ;;
 esac

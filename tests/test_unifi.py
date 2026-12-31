@@ -17,10 +17,13 @@ import build
 
 PACKAGE = "easytier-unifi"
 UNIT = "easytier.service"
+POLICY = "etc-systemd-system-easytierboot.target.wants.mount"
 CONFIG = b'network_secret = "test secret"\n'
 SYSTEMCTL = b"""#!/bin/sh
 set -eu
 fail=
+policy=etc-systemd-system-easytierboot.target.wants.mount
+wants=/etc/systemd/system/easytierboot.target.wants
 if [ -f /run/fail ]; then read -r fail < /run/fail; fi
 if [ "$fail" = "$1" ] && [ "$1" != try-restart ]; then exit 1; fi
 case "$1" in
@@ -29,6 +32,14 @@ case "$1" in
         if [ -f /run/active ]; then printf 'active\n'; else printf 'inactive\n'; fi
         ;;
     start|try-restart)
+        if [ "${2:-}" = "$policy" ]; then
+            if [ ! -e /run/policy-mounted ]; then
+                mkdir -p "$wants"
+                mount --bind /data/easytier/boot-policy "$wants"
+                : > /run/policy-mounted
+            fi
+            exit 0
+        fi
         if [ "$1" = try-restart ]; then
             [ -f /run/active ] || exit 0
             rm /run/active
@@ -38,10 +49,22 @@ case "$1" in
         /usr/bin/easytier-core -c /data/easytier/config.toml
         : > /run/active
         ;;
-    stop) rm -f /run/active ;;
+    stop)
+        if [ "${3:-}" = "$policy" ]; then
+            if [ -e /run/policy-mounted ]; then
+                umount -cn "$wants"
+                rm -f /run/policy-mounted
+            fi
+        else
+            rm -f /run/active
+        fi
+        ;;
+    enable)
+        ln -sf /usr/lib/systemd/system/easytier.service "$wants/easytier.service"
+        ;;
     --no-reload|--root=/)
         [ "$2" = disable ] && [ "$3" = easytier.service ]
-        rm -f /etc/systemd/system/multi-user.target.wants/easytier.service
+        rm -f "$wants/easytier.service"
         ;;
     *) exit 99 ;;
 esac
@@ -71,7 +94,10 @@ class DebianLifecycle(unittest.TestCase):
             payload["usr/bin/easytier-core"] = CORE.replace(b"VERSION", version.encode())
             build._make_unifi(cls.work / f"renamed-{version}.deb", version, payload)
         cls.programs = {}
-        for destination, source in (("/bin/sh", "/bin/sh"), ("/usr/bin/rm", shutil.which("rm"))):
+        utilities = ("rm", "mkdir", "stat", "mktemp", "install", "dpkg-query", "chmod",
+                     "sha256sum", "dpkg-deb", "tar", "sync", "ln", "mv", "rmdir", "readlink", "mount", "umount")
+        for destination, source in (("/bin/sh", "/bin/sh"),
+                                    *((f"/usr/bin/{name}", shutil.which(name)) for name in utilities)):
             cls.programs[destination] = source
             libs = subprocess.check_output(["ldd", source], text=True)
             for library in re.findall(r"(?:=>\s+|^\s*)(/\S+)", libs, re.M):
@@ -79,6 +105,10 @@ class DebianLifecycle(unittest.TestCase):
 
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.work)))
+        proc = self.root / "proc"
+        proc.mkdir()
+        self.run_checked("mount", "-t", "proc", "-o", "ro,nosuid,nodev,noexec", "proc", proc)
+        self.addCleanup(self.run_checked, "umount", proc)
         for destination, source in self.programs.items():
             target = self.root / destination.lstrip("/")
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -92,7 +122,10 @@ class DebianLifecycle(unittest.TestCase):
         self.run_dir = self.root / "run"
         self.manager = self.run_dir / "systemd/system"
         self.manager.mkdir(parents=True)
-        self.enabled = self.root / "etc/systemd/system/multi-user.target.wants" / UNIT
+        self.enabled = self.root / "etc/systemd/system/easytierboot.target.wants" / UNIT
+        self.policy = self.data / "boot-policy" / UNIT
+        self.backup = self.data / "recovery/current"
+        self.addCleanup(self.unmount_policy)
         self.unit = self.root / "usr/lib/systemd/system" / UNIT
         self.active = self.run_dir / "active"
         self.tun = self.root / "dev/net/tun"
@@ -102,6 +135,22 @@ class DebianLifecycle(unittest.TestCase):
         ctl = self.root / "usr/bin/systemctl"
         ctl.write_bytes(SYSTEMCTL)
         ctl.chmod(0o755)
+        sync = self.root / "usr/bin/sync"
+        sync.rename(sync.with_name("sync-real"))
+        sync.write_text("""#!/bin/sh
+if [ -e /run/fail-cache ] && [ -f "${2:-}/package.deb" ]; then
+    printf 'fixture: recovery filesystem write failed\\n' >&2
+    exit 1
+fi
+exec /usr/bin/sync-real "$@"
+""")
+        sync.chmod(0o755)
+
+    def unmount_policy(self):
+        marker = self.run_dir / "policy-mounted"
+        if marker.exists():
+            self.run_checked("umount", self.enabled.parent)
+            marker.unlink()
 
     def run_checked(self, *args, ok=True):
         result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -133,6 +182,68 @@ class DebianLifecycle(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), CONFIG)
         self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o600)
 
+    def assert_backup_version(self, version):
+        subprocess.run(["sha256sum", "--check", "--strict", "--status", "SHA256SUMS"], cwd=self.backup, check=True)
+        actual = self.run_checked("dpkg-deb", "--field", self.backup / "package.deb", "Version")
+        self.assertEqual(actual.strip(), version)
+
+    def test_install_reconstructs_archive_after_local_input_is_deleted(self):
+        source = self.root / "locally-renamed.deb"
+        shutil.copyfile(self.work / "renamed-1.0-1.deb", source)
+        parts = ("--ctrl-tarfile", "--fsys-tarfile")
+        original = [subprocess.check_output(["dpkg-deb", part, source]) for part in parts]
+        self.dpkg("-i", source)
+        source.unlink()
+
+        cache = self.data / "recovery"
+        current = cache / "current"
+        self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o700)
+        saved = current / "package.deb"
+        sums = current / "SHA256SUMS"
+        for path in (saved, sums):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual((path.stat().st_uid, path.stat().st_gid), (0, 0))
+        subprocess.run(["sha256sum", "--check", "--strict", sums.name], cwd=current, check=True)
+        restored = [subprocess.check_output(["dpkg-deb", part, saved]) for part in parts]
+        self.assertEqual(restored, original)
+
+    def test_write_failure_keeps_previous_generation_until_reconfigure(self):
+        self.install()
+        old = self.backup.resolve()
+        fault = self.run_dir / "fail-cache"
+        fault.touch()
+        self.assertIn("recovery filesystem write failed", self.install("1.0-2", ok=False))
+        self.assertEqual(self.backup.resolve(), old)
+        self.assert_backup_version("1.0-1")
+        self.assertEqual(list(self.backup.parent.glob("generation.*")), [old])
+        fault.unlink()
+        self.dpkg("--configure", PACKAGE)
+        self.assert_backup_version("1.0-2")
+        self.assertFalse(old.exists())
+
+    def test_refuses_untrusted_recovery_location(self):
+        outside = self.data.with_name("unrelated")
+        outside.mkdir()
+        (self.data / "recovery").symlink_to("../unrelated", target_is_directory=True)
+        self.assertIn("unsafe cache directory", self.install(ok=False))
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_enable_disable_survives_recreating_volatile_wants(self):
+        self.install()
+        self.enable()
+        self.assertTrue(self.policy.is_symlink())
+        self.unmount_policy()
+        self.assertFalse(self.enabled.is_symlink())
+        self.enabled.parent.rmdir()
+        self.chroot("/usr/bin/systemctl", "start", POLICY)
+        self.assertEqual(self.run_checked("systemctl", f"--root={self.root}", "is-enabled", UNIT).strip(), "enabled")
+
+        self.run_checked("systemctl", f"--root={self.root}", "disable", UNIT)
+        self.assertFalse(self.policy.is_symlink())
+        self.enable()
+        self.assertTrue(self.policy.is_symlink())
+        self.assertFalse(self.active.exists())
+
     def test_fresh_repeated_install_and_offline_configuration(self):
         self.install()
         self.install()
@@ -163,6 +274,7 @@ class DebianLifecycle(unittest.TestCase):
                 starts.unlink(missing_ok=True)
                 for version in ("1.0-2", "1.0-2", "1.0-1"):
                     self.install(version)
+                    self.assert_backup_version(version)
                     self.assert_config()
                     self.assertEqual(self.active.exists(), running)
                     self.assertEqual(self.enabled.is_symlink(), enabled)
@@ -194,6 +306,7 @@ class DebianLifecycle(unittest.TestCase):
                 expected = "TUN device" if fault.endswith("-tun") else "configuration"
                 self.assertIn(expected, self.chroot("/usr/bin/systemctl", "start", UNIT, ok=False))
                 self.assertIn(expected, self.install("1.0-2", ok=False))
+                self.assert_backup_version("1.0-1")
                 self.assertTrue(self.active.exists())
                 self.assertTrue(self.enabled.is_symlink())
                 self.assertEqual((self.run_dir / "starts").read_text(), "1.0-1\n")
@@ -242,6 +355,8 @@ class DebianLifecycle(unittest.TestCase):
         self.assertFalse(self.active.exists())
         self.assertFalse(self.unit.exists())
         self.assertFalse(self.enabled.is_symlink())
+        self.assertFalse(self.backup.parent.exists())
+        self.assertFalse(self.policy.parent.exists())
         self.dpkg("--remove", PACKAGE)
         self.dpkg("--purge", PACKAGE)
         self.dpkg("--purge", PACKAGE)

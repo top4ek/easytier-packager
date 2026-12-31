@@ -33,4 +33,6 @@ Install the desired local DEB with `dpkg -i`. Config bytes and permissions and s
 
 ## Firmware upgrades
 
-Keep a copy of the verified DEB and a private copy of the config off-device. This candidate does not cache itself or install a firmware recovery trigger. The offline recovery artifact and persisted boot policy are tracked in #17, and firmware boot integration is tracked in #18. Do not rely on the candidate for unattended recovery or a factory reset.
+Keep a verified DEB and a private copy of the config off-device. Install with persistent `/data` available. A successful install, upgrade or downgrade reconstructs the installed version under `/data/easytier/recovery/`, with a separate SHA-256 checksum. The reconstructed DEB contains the same package metadata, scripts and payload, not the live config; its outer bytes need not match the input file. A failed refresh leaves the previous complete generation in place.
+
+On a running systemd host, installation bind-mounts the package's private boot-policy directory from `/data` so plain `systemctl enable` and `disable` update persistent state. `systemctl stop` does not change it. Explicit removal clears both the recovery cache and boot policy. Firmware boot integration is tracked in #18; do not rely on this candidate for unattended recovery or a factory reset.
