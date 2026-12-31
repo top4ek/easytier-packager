@@ -288,18 +288,22 @@ def download_upstream(upstream_tag: str, dest: Path, *, arches: tuple[str, ...] 
 
     sums_path = dest / "SHA256SUMS"
     sums_digest = _asset_sha256(assets["SHA256SUMS"])
-    if not sums_path.is_file() or (sums_digest and _sha256_file(sums_path) != sums_digest):
+    if not sums_digest or not sums_path.is_file() or _sha256_file(sums_path) != sums_digest:
         fetch("SHA256SUMS")
-    if sums_digest and _sha256_file(sums_path) != sums_digest:
-        raise BuildError(f"SHA-256 mismatch for downloaded SHA256SUMS from {upstream_tag}")
+        if sums_digest and _sha256_file(sums_path) != sums_digest:
+            raise BuildError(f"SHA-256 mismatch for downloaded SHA256SUMS from {upstream_tag}")
     published_sums = _read_sha256sums(sums_path)
 
     for name in required:
-        expected = _asset_sha256(assets[name]) or published_sums.get(name)
-        if not expected:
-            raise BuildError(f"upstream release {upstream_tag} has no sha256 digest for {name}")
-        if name in published_sums and published_sums[name] != expected:
+        expected = published_sums.get(name)
+        if expected is None:
+            raise BuildError(f"upstream SHA256SUMS does not list {name}")
+        github_digest = _asset_sha256(assets[name])
+        if github_digest is not None and github_digest != expected:
             raise BuildError(f"upstream digest disagrees with SHA256SUMS for {name}")
+
+    for name in required:
+        expected = published_sums[name]
         target = dest / name
         if not target.is_file() or _sha256_file(target) != expected:
             fetch(name)
