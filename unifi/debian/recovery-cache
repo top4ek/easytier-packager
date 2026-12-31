@@ -80,6 +80,7 @@ case "$1" in
             printf '%s  %s\n' "$digest" "$tree/$path" | sha256sum --check --status || fail "packaged file changed: $path"
         done < "$lib/recovery-files"
         install -m 0644 "$lib/recovery-files" "$tree$lib/recovery-files"
+        find "$tree" -type d -exec chmod 0755 {} +
         TMPDIR="$stage" SOURCE_DATE_EPOCH=0 DPKG_DEB_THREADS_MAX=1 dpkg-deb \
             --build --root-owner-group --uniform-compression -Zgzip -z6 "$tree" "$stage/package.deb" >/dev/null
         chmod 0600 "$stage/package.deb"

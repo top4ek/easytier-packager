@@ -408,8 +408,57 @@ class BuildTests(unittest.TestCase):
         sums = out / "SHA256SUMS"
         sums.write_text(sums.read_text().replace(sha256(package.read_bytes()), sha256(archive)))
         package.write_bytes(archive)
-        with self.assertRaisesRegex(buildmod.VerificationError, "dpkg-deb --ctrl-tarfile"):
+        with self.assertRaisesRegex(buildmod.VerificationError, "not a Debian ar archive"):
             buildmod.verify(out, TAG)
+
+    def test_publisher_rejects_extra_duplicate_and_partial_deb_members(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        package = out / UNIFI_NAME
+        sums = out / "SHA256SUMS"
+        original, manifest = package.read_bytes(), sums.read_text()
+        extra = self.tmp / "_ignored"
+        extra.write_bytes(b"unverified ar member\n")
+        for case in ("extra", "duplicate", "partial"):
+            with self.subTest(case=case):
+                package.write_bytes(original)
+                if case == "duplicate":
+                    extra = self.tmp / "data.tar.gz"
+                    extra.write_bytes(subprocess.check_output(["ar", "p", package, extra.name]))
+                if case == "partial":
+                    package.write_bytes(original + b"partial ar header")
+                else:
+                    subprocess.run(["ar", "q", package, extra], check=True)
+                sums.write_text(manifest.replace(sha256(original), sha256(package.read_bytes())))
+                with patch("publish.releases", side_effect=AssertionError("unexpected GitHub call")):
+                    with self.assertRaisesRegex(buildmod.VerificationError, "unexpected DEB archive data"):
+                        publish(TAG)
+
+    def test_publisher_accepts_verified_deb_release_set(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        assets = [dict(name=p.name, digest="sha256:" + sha256(p.read_bytes()), state="uploaded")
+                  for p in out.iterdir()]
+        draft = dict(tag_name=TAG, draft=True, name=TAG, id=17, prerelease=False)
+        previous = dict(tag_name="v2.7.2-1", draft=False, prerelease=False)
+        real_run = subprocess.run
+        requests = []
+
+        def capture_gh(args, **kwargs):
+            if args[0] != "gh":
+                return real_run(args, **kwargs)
+            requests.append(args)
+            return subprocess.CompletedProcess(args, 0)
+
+        with (patch.dict(os.environ, GITHUB_SHA=COMMIT),
+              patch("publish.releases", return_value=[previous, draft]),
+              patch("publish._draft_assets", return_value=assets),
+              patch("publish.subprocess.run", side_effect=capture_gh)):
+            publish(TAG)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0][:6], ["gh", "api", "--silent", "-X", "PATCH", "repos/{owner}/{repo}/releases/17"])
 
     def test_verify_rejects_duplicate_tar_members_even_with_valid_checksums(self):
         out = self.build()

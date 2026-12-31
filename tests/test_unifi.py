@@ -109,7 +109,7 @@ class DebianLifecycle(unittest.TestCase):
             payload["usr/bin/easytier-core"] = CORE.replace(b"VERSION", version.encode())
             build._make_unifi(cls.work / f"renamed-{version}.deb", version, payload)
         cls.programs = {}
-        utilities = ("rm", "mkdir", "stat", "mktemp", "install", "dpkg-query", "dpkg-split", "chmod",
+        utilities = ("rm", "mkdir", "stat", "mktemp", "install", "dpkg-query", "dpkg-split", "chmod", "find",
                      "sha256sum", "dpkg-deb", "tar", "sync", "ln", "mv", "rmdir", "readlink", "mount", "umount")
         for destination, source in (
             ("/bin/sh", "/bin/sh"), ("/usr/bin/python3", "/usr/bin/python3"), ("/usr/bin/dpkg-real", shutil.which("dpkg")),

@@ -526,6 +526,32 @@ def _make_unifi(output: Path, version: str, files: dict[str, bytes]) -> None:
                   "-Zgzip", "-z6", tree, output, env=env)
 
 
+def _verify_deb_envelope(package: Path) -> None:
+    # dpkg-deb decodes the tar members but can ignore trailing ar members.
+    # Reject anything outside the exact three-member envelope we produce.
+    with package.open("rb") as stream:
+        end = os.fstat(stream.fileno()).st_size
+        if stream.read(8) != b"!<arch>\n":
+            raise VerificationError(f"{package.name}: not a Debian ar archive")
+        for expected in (b"debian-binary", b"control.tar.gz", b"data.tar.gz"):
+            header = stream.read(60)
+            name, length = header[:16].rstrip(b" ").removesuffix(b"/"), header[48:58].rstrip(b" ")
+            if len(header) != 60 or header[58:] != b"`\n" or name != expected or not length.isdigit():
+                raise VerificationError(f"{package.name}: invalid DEB member {expected.decode()}")
+            size = int(length)
+            if size == 0 or stream.tell() + size + size % 2 > end:
+                raise VerificationError(f"{package.name}: invalid length for DEB member {expected.decode()}")
+            if expected == b"debian-binary":
+                if size != 4 or stream.read(4) != b"2.0\n":
+                    raise VerificationError(f"{package.name}: bad debian-binary")
+            else:
+                stream.seek(size, os.SEEK_CUR)
+            if size % 2 and stream.read(1) != b"\n":
+                raise VerificationError(f"{package.name}: invalid DEB member padding")
+        if stream.tell() != end:
+            raise VerificationError(f"{package.name}: unexpected DEB archive data")
+
+
 def _deb_files(package: Path, option: str, expected: dict[str, int]) -> dict[str, bytes]:
     directories = {str(parent) for name in expected for parent in PurePosixPath(name).parents}
     seen = set()
@@ -900,6 +926,7 @@ def verify(directory: Path, tag: str, *, root: Path = ROOT) -> None:
         _verify_bundled_licenses(data_members, license_prefix, name, provenance_bytes, values)
 
     package = directory / unifi_name
+    _verify_deb_envelope(package)
     control = _deb_files(package, "--ctrl-tarfile", _UNIFI_CONTROL_MODES)
     if control["control"] != _unifi_control(version):
         raise VerificationError(f"{unifi_name}: control metadata does not match the generated package metadata")
