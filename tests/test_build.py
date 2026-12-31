@@ -68,7 +68,8 @@ class BuildTests(unittest.TestCase):
         self.root = self.tmp / "root"
         self.upstream = self.tmp / "upstream"
         self.dist = self.tmp / "dist"
-        self.write_file(self.root / "config.toml.example", "instance_name = \"test\"\n")
+        self.example = (REPO / "config.toml.example").read_bytes()
+        self.write_file(self.root / "config.toml.example", self.example)
         self.write_file(self.root / "LICENSE", "MIT test\n")
         self.write_file(self.root / "licenses/EasyTier-LICENSE", "LGPL test\n")
         self.write_file(self.root / "licenses/GPL-3.0", "GPL test\n")
@@ -206,7 +207,7 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(files["./opt/bin/easytier-cli"][1], self.binaries[zip_arch]["cli"])
             self.assertEqual(files["./opt/bin/easytier-core"][0].mode & 0o777, 0o755)
             self.assertEqual(files["./opt/bin/easytier-cli"][0].mode & 0o777, 0o755)
-            self.assertEqual(files["./opt/etc/easytier/config.toml.example"][1], b'instance_name = "test"\n')
+            self.assertEqual(files["./opt/etc/easytier/config.toml.example"][1], self.example)
             self.assertEqual(files["./opt/etc/easytier/config.toml.example"][0].mode & 0o777, 0o644)
             self.assertEqual(files["./opt/share/licenses/easytier/provenance.txt"][1], (out / "provenance.txt").read_bytes())
             for name in data:
@@ -237,7 +238,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(files["bin/easytier-core"][1], self.binaries["aarch64"]["core"])
         self.assertEqual(files["bin/easytier-cli"][1], self.binaries["aarch64"]["cli"])
         self.assertEqual(files["bin/easytier-core"][0].mode & 0o777, 0o755)
-        self.assertEqual(files["config.toml.example"][1], b'instance_name = "test"\n')
+        self.assertEqual(files["config.toml.example"][1], self.example)
         self.assertEqual(files["licenses/provenance.txt"][1], (out / "provenance.txt").read_bytes())
         for name in entries:
             self.assertNotIn("readme", name.lower())
@@ -747,7 +748,7 @@ class BuildTests(unittest.TestCase):
         original_sums = sums.read_text()
 
         def different_example(_):
-            return b'instance_name = "another-router"\n'
+            return b'instance_name = "another-router"\n'.ljust(len(self.example))
 
         for package in sorted(IPK_NAMES | {UNIFI_NAME}):
             with self.subTest(package=package):
@@ -768,6 +769,32 @@ class BuildTests(unittest.TestCase):
                 finally:
                     path.write_bytes(original)
                     sums.write_text(original_sums)
+
+    def test_publisher_rejects_replaced_config_examples_before_github_calls(self):
+        out = self.build()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(out.parent)
+        sums = out / "SHA256SUMS"
+
+        def different_example(data):
+            return b'instance_name = "other-router"\n'.ljust(len(data))
+
+        updated_sums = []
+        for line in sums.read_text().splitlines():
+            _, package = line.split("  ", 1)
+            path = out / package
+            if package in IPK_NAMES:
+                path.write_bytes(self.replace_tar_member(
+                    path.read_bytes(), "./data.tar.gz", lambda data: self.replace_tar_member(
+                        data, "./opt/etc/easytier/config.toml.example", different_example)))
+            elif package == UNIFI_NAME:
+                path.write_bytes(self.replace_tar_member(path.read_bytes(), "config.toml.example", different_example))
+            updated_sums.append(f"{sha256(path.read_bytes())}  {package}")
+        sums.write_text("\n".join(updated_sums) + "\n")
+
+        with patch("subprocess.run", side_effect=AssertionError("unexpected GitHub call")):
+            with self.assertRaisesRegex(buildmod.VerificationError, "config.toml.example differs from source"):
+                publish(TAG)
 
     def test_publisher_rejects_mismatched_aarch64_binaries_before_github_calls(self):
         out = self.build()
