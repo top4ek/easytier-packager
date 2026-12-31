@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble the unsigned Alpine release assets without publishing."""
+"""Assemble or verify unsigned Alpine release assets without publishing."""
 
 import argparse
 import shutil
@@ -9,6 +9,15 @@ from pathlib import Path
 
 import alpine
 import build as router
+
+
+def _verify_release(tag: str, dist: Path) -> None:
+    upstream_tag, version = router.parse_tag(tag)
+    apk_version = alpine._apk_version(version)
+    arches = tuple(alpine._ELF_MACHINES)
+    router._verify_artifact_set(dist, {alpine._package_name(apk_version, arch) for arch in arches})
+    router._verify_provenance((dist / "provenance.txt").read_bytes(),
+                              tag=tag, version=apk_version, upstream_tag=upstream_tag, arches=arches)
 
 
 def _prepare(tag: str, candidates: Path, dist: Path) -> str:
@@ -46,13 +55,19 @@ def _prepare(tag: str, candidates: Path, dist: Path) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag", help="packager tag (for example v2.7.2-2)")
-    parser.add_argument("--candidates", type=Path, required=True, help="directory of both artifacts from one trusted CI run")
-    parser.add_argument("--dist", type=Path, required=True, help="fresh output directory for the unsigned assets")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--candidates", type=Path, help="directory of both artifacts from one trusted CI run")
+    mode.add_argument("--verify", action="store_true", help="check the exact release files, checksums and provenance")
+    parser.add_argument("--dist", type=Path, required=True, help="release asset directory (fresh when assembling)")
     args = parser.parse_args()
     try:
-        print(_prepare(args.tag, args.candidates, args.dist))
+        if args.verify:
+            _verify_release(args.tag, args.dist)
+        else:
+            print(_prepare(args.tag, args.candidates, args.dist))
     except (router.BuildError, router.VerificationError, OSError) as exc:
-        print(f"Alpine release preparation failed: {exc}", file=sys.stderr)
+        action = "verification" if args.verify else "preparation"
+        print(f"Alpine release {action} failed: {exc}", file=sys.stderr)
         return 1
     return 0
 
