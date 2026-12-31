@@ -42,11 +42,11 @@ jobs:
           ALPINE_ARCH: ${{ matrix.arch }}
         run: |
           python3 -c 'from pathlib import Path; import os, build; build.download_upstream("v2.7.2", Path("alpine-test-upstream"), arches=(os.environ["ALPINE_ARCH"],))'
-      - name: Test trusted offline APK lifecycle on Alpine 3.24
+      - name: Test unsigned offline APK lifecycle on Alpine 3.25
         run: |
           docker build --tag easytier-alpine-test - <<'DOCKERFILE'
-          FROM alpine:3.24
-          RUN apk add --no-cache python3 openrc libcap-getcap iproute2-minimal openssl
+          FROM alpine:3.25
+          RUN apk add --no-cache python3 openrc libcap-getcap iproute2-minimal
           DOCKERFILE
           if [[ ! -c /dev/net/tun ]]; then
             sudo install -d /dev/net
@@ -90,24 +90,24 @@ jobs:
         with:
           pattern: easytier-alpine-*
           path: ${{ runner.temp }}/alpine-candidates
-      - name: Rehearse preparation of the signed release set
+      - name: Rehearse preparation of the unsigned release set
         run: |
           docker build --tag easytier-alpine-release - <<'DOCKERFILE'
-          FROM alpine:3.24
-          RUN apk add --no-cache python3 openssl
+          FROM alpine:3.25
+          RUN apk add --no-cache python3
           DOCKERFILE
           docker run --rm --network none \
             -v "$PWD:/repo:ro" \
             -v "$RUNNER_TEMP/alpine-candidates:/candidates:ro" \
             -e EASYTIER_ALPINE_REVISION -e PYTHONDONTWRITEBYTECODE=1 \
             easytier-alpine-release sh -ec '
-              umask 077
-              openssl genpkey -quiet -algorithm RSA -out /tmp/ci-signing-key.pem
               python3 /repo/alpine_release.py "v2.7.2-$EASYTIER_ALPINE_REVISION" \
-                --candidates /candidates --sign-key /tmp/ci-signing-key.pem --dist /tmp/release
+                --candidates /candidates --dist /tmp/release
               cd /tmp/release
               sha256sum -c SHA256SUMS
-              apk --network=no --keys-dir /tmp/release verify \
-                "easytier-2.7.2-r$EASYTIER_ALPINE_REVISION-x86_64.apk" \
-                "easytier-2.7.2-r$EASYTIER_ALPINE_REVISION-aarch64.apk"
+              test "$(ls -1A | wc -l)" -eq 4
+              for arch in x86_64 aarch64; do
+                package="easytier-2.7.2-r$EASYTIER_ALPINE_REVISION-$arch.apk"
+                cmp "$package" "/candidates/easytier-alpine-$arch/$package"
+              done
             '

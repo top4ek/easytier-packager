@@ -1,12 +1,12 @@
 # EasyTier on Alpine Linux
 
-The standalone APK installs both `easytier-core` and `easytier-cli`, an OpenRC service template, a configuration example and license/source notices. It is an APKv3 for **Alpine 3.24 on x86_64 or aarch64** with `apk-tools` 3 and OpenRC 0.63.2 or newer. It does not need a glibc shim. The package creates the system user and group `easytier` and sets `/etc/easytier` to `root:easytier` mode `0750`. It does not create an instance, start a process or enable a service at boot.
+The standalone APK installs both `easytier-core` and `easytier-cli`, an OpenRC service template, a configuration example and license/source notices. It is an APKv3 for **Alpine 3.25 on x86_64 or aarch64** with `apk-tools` 3 and OpenRC 0.63.2 or newer. It does not need a glibc shim. The package creates the system user and group `easytier` and sets `/etc/easytier` to `root:easytier` mode `0750`. It does not create an instance, start a process or enable a service at boot.
 
 EasyTier v2.7.2 publishes self-contained Linux x86_64 and aarch64 archives but no 32-bit Linux x86 archive. The upstream `app-*-release.apk` files are Android apps, not Alpine packages. No 32-bit `x86` APK is produced.
 
 ## Build
 
-From the repository root in an isolated Alpine builder, use Python 3.11+, `apk-tools` 3 and authenticated `gh`. Run as root inside the builder so the package records root ownership:
+From the repository root in an isolated Alpine 3.25 builder, use Python 3.11+, `apk-tools` 3 and authenticated `gh`. Run as root inside the builder so the package records root ownership:
 
 ```sh
 python3 alpine.py v2.7.2-2 --dist dist-alpine
@@ -17,7 +17,7 @@ The default architecture is `x86_64`. The build verifies the official release ar
 
 The unsigned build writes only `easytier-<version>-r<revision>-<arch>.apk`, `provenance.txt` and `SHA256SUMS`. The scheduled Entware/UniFi publisher does not consume it.
 
-To download a CI build without publishing a release, run **Alpine APK** from Actions on the repository's `main` branch. Set **revision** to `2` (the default) or a higher integer without leading zeros. Download and extract `easytier-alpine-x86_64` or `easytier-alpine-aarch64` for the target returned by `apk --print-arch`. Each artifact contains the unsigned `2.7.2-r<revision>` APK, `provenance.txt` and `SHA256SUMS`. CI tests a signed copy for a trusted offline upgrade from `2.7.2-r1` on each native architecture. Pull requests test revision `2`; use a trusted `main` run for installation, not an unreviewed PR. The artifacts expire after seven days.
+To download a CI build without publishing a release, run **Alpine APK** from Actions on the repository's `main` branch. Set **revision** to `2` (the default) or a higher integer without leading zeros. Download and extract `easytier-alpine-x86_64` or `easytier-alpine-aarch64` for the target returned by `apk --print-arch`. Each artifact contains the unsigned `2.7.2-r<revision>` APK, `provenance.txt` and `SHA256SUMS`. Pull requests test revision `2`; use a reviewed `main` run for installation, not an unreviewed PR. The artifacts expire after seven days.
 
 CI builds the same candidate twice and compares the APK, `provenance.txt` and `SHA256SUMS` byte for byte. It checks the exact three regular files, both checksums, and provenance for the requested revision and architecture before uploading the unsigned artifact. To repeat that check offline (Python 3.11+, no `apk` or root required):
 
@@ -25,18 +25,18 @@ CI builds the same candidate twice and compares the APK, `provenance.txt` and `S
 python3 alpine.py v2.7.2-2 --arch aarch64 --dist /path/to/extracted-artifact --verify
 ```
 
-This checks internal consistency, not authenticity. The native tests sign copies with a temporary key, check trust rejection, and run the complete OpenRC lifecycle without `--allow-untrusted`. After both native jobs pass, CI rehearses preparing and verifying the signed release set with another temporary key. It does not upload those signed copies or create a release.
+This checks internal consistency, not authenticity. On both native architectures CI checks that the default trust policy rejects the unsigned files, then exercises offline install, upgrade from `2.7.2-r1`, OpenRC and removal using those same files. CI also assembles the release set offline and checks that both APKs are byte-identical to their tested candidates. It does not create a release.
 
-## Prepare a signed GitHub Release
+## Prepare an unsigned GitHub Release
 
-Use the reviewed checkout at the SHA of a successful **Alpine APK** run on `main`. Download both unsigned artifacts from that one run into `candidates/`, using their artifact names as subdirectories. Keep the signing private key on an offline operator-controlled Alpine 3.24 builder with `python3`, `openssl` and `apk-tools` 3. If this is the first release, the operator provisions and backs up a dedicated key there (`umask 077; openssl genpkey -algorithm RSA -out /secure/easytier-alpine.pem`). Reuse the key for subsequent releases; never upload it, including to GitHub Actions.
+Use the reviewed checkout at the SHA of a successful **Alpine APK** run on `main`. Download both artifacts from that one run into `candidates/`, using their artifact names as subdirectories. Run the following in an offline Alpine 3.25 environment with `python3` and `apk-tools` 3. No signing key is needed.
 
 ```sh
 python3 alpine_release.py v2.7.2-2 --candidates candidates \
-  --sign-key /secure/easytier-alpine.pem --dist dist-alpine-release
+  --dist dist-alpine-release
 ```
 
-The command leaves the unsigned inputs untouched, checks that their source metadata agrees, signs a copy of each APK, verifies both against only the release key, and writes exactly five assets: two signed APKs, `easytier-alpine.pub`, combined `provenance.txt` and `SHA256SUMS`. It prints the exact per-architecture URLs, signed SHA-256 checksums and the SHA-256 fingerprint of the public key's DER bytes. Save that output for the release notes and send the public-key fingerprint to recipients through a separate authenticated channel.
+The command verifies both APKs and their candidate checksums, requires shared provenance fields to agree, and writes exactly four assets: the unchanged unsigned APK for each architecture, combined `provenance.txt` and `SHA256SUMS`. It prints the direct versioned URLs and SHA-256 checksums for the release notes.
 
 **Only after explicit release approval**, from the GitHub-connected workstation, create a draft at the tested commit:
 
@@ -45,41 +45,28 @@ gh release create alpine-v2.7.2-r2 dist-alpine-release/* --draft --latest=false 
   --target "$source_sha" --title 'EasyTier 2.7.2-r2 for Alpine' --notes-file release-notes.txt
 ```
 
-Set `source_sha` to the tested commit and use the preparation output and successful CI run URL in `release-notes.txt`. For a different revision, use the tag printed by the tool. If the tag or a draft already exists, stop and inspect it; never replace a published asset. Before publishing, download the draft assets to a fresh directory, check the exact five names and compare their digests with the local signed set. Mark the release as **not latest**, then publish it from the draft. Re-download by the versioned URL and repeat digest and signature verification after publication.
+Set `source_sha` to the tested commit and use the preparation output and successful CI run URL in `release-notes.txt`. For a different revision, use the tag printed by the tool. If the tag or a draft already exists, stop and inspect it; never replace a published asset. Before publishing, download the draft assets to a fresh directory, check the exact four names and compare their digests with the local set. Mark the release as **not latest**, then publish it from the draft. Re-download by the versioned URL and repeat digest verification after publication.
 
 The `alpine-v…` tag is independent of scheduled `v…` router releases and does not change their expected assets or revision selection. A combined router/Alpine release would require the producer, verifier, publisher and expected artifact set to change together at the [#21 integration gate](https://github.com/top4ek/easytier-packager/issues/21).
 
-## Install a signed release offline
+## Install an unsigned APK offline
 
-Download the APK matching `apk --print-arch`, `SHA256SUMS` and the public key for the same versioned release. For example, on x86_64, the planned first release asset is `https://github.com/top4ek/easytier-packager/releases/download/alpine-v2.7.2-r2/easytier-2.7.2-r2-x86_64.apk`. Transfer them to the host. Compare the public key fingerprint with the one received from the operator, using `openssl pkey -pubin -in easytier-alpine.pub -outform DER | sha256sum` on a trusted workstation. Do not trust a fingerprint obtained only from the same download.
+Download the APK matching `apk --print-arch` and `SHA256SUMS` from the same reviewed release or CI run. For example, the planned first x86_64 release URL is `https://github.com/top4ek/easytier-packager/releases/download/alpine-v2.7.2-r2/easytier-2.7.2-r2-x86_64.apk`. Transfer both files to the host. A matching checksum detects corruption; it does not authenticate the publisher. Do not install an APK of unknown origin.
 
-As root, from the download directory after verifying the fingerprint:
+As root, from the download directory:
 
 ```sh
-revision=2
+revision=2  # Use the revision you downloaded.
 package="easytier-2.7.2-r${revision}-$(apk --print-arch).apk"
-sha256sum --check --ignore-missing SHA256SUMS
-# Proceed only if the selected APK and the key are both listed as OK.
-install -m 0644 easytier-alpine.pub /etc/apk/keys/easytier-alpine.pub &&
-  apk --network=no verify "./$package" &&
-  apk --network=no add "./$package" &&
+digest=$(awk -v file="$package" '$2 == file { digest = $1; matches++ }
+    END { if (matches != 1) exit 1; print digest }' SHA256SUMS) &&
+  printf '%s  %s\n' "$digest" "$package" | sha256sum -c - &&
+  apk add --network=no --allow-untrusted "./$package" &&
   easytier-core --version &&
   easytier-cli --version
 ```
 
-The standard offline install and upgrade do not use `--allow-untrusted`.
-
-### Unsigned development artifacts
-
-If explicitly testing a trusted unsigned Actions build before release, transfer all three files. Do not use this exception for published releases or artifacts of unknown origin:
-
-```sh
-revision=2  # Set this to the revision of the APK you downloaded.
-sha256sum -c SHA256SUMS &&
-  apk add --network=no --allow-untrusted "./easytier-2.7.2-r${revision}-$(apk --print-arch).apk" &&
-  easytier-core --version &&
-  easytier-cli --version
-```
+Use `--allow-untrusted` only for this verified local file. Do not change the host's APK trust settings.
 
 The binaries are in `/usr/bin`, the OpenRC template is `/etc/init.d/easytier`, and the license files and embedded `provenance.txt` are in `/usr/share/licenses/easytier`. For offline installation, have the system dependencies `busybox`, `openrc` and `python3` installed beforehand. The launcher uses Python's TOML parser to pass `rpc_portal` to EasyTier 2.7.2, which only reads that setting as a process option.
 
@@ -105,6 +92,6 @@ The host must permit OpenRC to grant `CAP_NET_ADMIN` (TUN and routes) and `CAP_N
 
 Before upgrading from the old single-service layout, stop and disable `easytier` with the old package still installed. After installing the new APK, copy the old `config.toml` to a named file with owner `root:easytier` and mode `0640`, then create and explicitly enable the named service if desired. The package does not migrate files or runlevel entries automatically.
 
-For later upgrades, stop running instances, verify the new APK, and repeat `apk add` with the newer file. Instance configurations, service symlinks and runlevel entries are preserved. Start the instances again when ready.
+For later upgrades, stop running instances and repeat the offline install command with the new file and its matching checksum. Instance configurations, service symlinks and runlevel entries are preserved. Start the instances again when ready.
 
 Before removal, stop and disable each instance, and remove its symlink from `/etc/init.d`. Then run `apk del --network=no easytier`. Instance configurations and the system user/group remain, so the permissions also survive a reinstall. Back up or remove them separately.
