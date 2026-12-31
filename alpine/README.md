@@ -29,14 +29,22 @@ This checks internal consistency, not authenticity. On both native architectures
 
 ## Prepare an unsigned GitHub Release
 
-Use the reviewed checkout at the SHA of a successful **Alpine APK** run on `main`. Download both artifacts from that one run into `candidates/`, using their artifact names as subdirectories. Run the following in an offline Alpine 3.25 environment with `python3` and `apk-tools` 3. No signing key is needed.
+Use the reviewed checkout at the SHA of a successful **Alpine APK** run on `main`. Download and extract `easytier-release-alpine-2.7.2-r2` (or the matching revision) into `dist-alpine-release/`. The artifact expires after seven days. It contains exactly four assets: the same unsigned APKs tested on x86_64 and aarch64, combined `provenance.txt` and `SHA256SUMS`. The **release-set** job summary lists the planned versioned URLs and SHA-256 checksums for the release notes. The workflow does not create a release.
+
+Verify the extracted artifact offline before using it (Python 3.11+, no `apk` or root required):
+
+```sh
+python3 alpine_release.py v2.7.2-2 --verify --dist dist-alpine-release
+```
+
+To assemble the same set locally instead, download both architecture artifacts from the same run into `candidates/`, using their artifact names as subdirectories. Run this in an offline Alpine 3.25 environment with `python3` and `apk-tools` 3. No signing key is needed.
 
 ```sh
 python3 alpine_release.py v2.7.2-2 --candidates candidates \
   --dist dist-alpine-release
 ```
 
-The command verifies both APKs and their candidate checksums, requires shared provenance fields to agree, and writes exactly four assets: the unchanged unsigned APK for each architecture, combined `provenance.txt` and `SHA256SUMS`. It prints the direct versioned URLs and SHA-256 checksums for the release notes.
+Local assembly checks both APKs and their candidate checksums, requires shared provenance fields to agree, and prints the planned URLs and checksums.
 
 **Only after explicit release approval**, from the GitHub-connected workstation, create a draft at the tested commit:
 
@@ -45,7 +53,7 @@ gh release create alpine-v2.7.2-r2 dist-alpine-release/* --draft --latest=false 
   --target "$source_sha" --title 'EasyTier 2.7.2-r2 for Alpine' --notes-file release-notes.txt
 ```
 
-Set `source_sha` to the tested commit and use the preparation output and successful CI run URL in `release-notes.txt`. For a different revision, use the tag printed by the tool. If the tag or a draft already exists, stop and inspect it; never replace a published asset.
+Set `source_sha` to the tested commit and use the URLs and checksums from the job summary (or local assembly output) and the successful CI run URL in `release-notes.txt`. For a different revision, use the matching tag. If the tag or a draft already exists, stop and inspect it; never replace a published asset.
 
 Before publishing, download the four draft assets to a fresh directory, excluding GitHub's automatically generated source archives. Verify the exact filenames, checksums and combined provenance with Python 3.11+ (no network, `apk` or root required):
 
@@ -53,7 +61,7 @@ Before publishing, download the four draft assets to a fresh directory, excludin
 python3 alpine_release.py v2.7.2-2 --verify --dist /path/to/downloaded-assets
 ```
 
-Also compare the downloaded `SHA256SUMS` with the locally prepared one; the offline check establishes internal consistency, not authenticity. Mark the release as **not latest**, then publish it from the draft. Re-download by the versioned URLs and repeat both checks after publication.
+Also compare the downloaded `SHA256SUMS` with the one from the reviewed CI artifact or local assembly; the offline check establishes internal consistency, not authenticity. Mark the release as **not latest**, then publish it from the draft. Re-download by the versioned URLs and repeat both checks after publication.
 
 The `alpine-v…` tag is independent of scheduled `v…` router releases and does not change their expected assets or revision selection. A combined router/Alpine release would require the producer, verifier, publisher and expected artifact set to change together at the [#21 integration gate](https://github.com/top4ek/easytier-packager/issues/21).
 

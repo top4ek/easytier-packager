@@ -90,23 +90,38 @@ jobs:
         with:
           pattern: easytier-alpine-*
           path: ${{ runner.temp }}/alpine-candidates
-      - name: Rehearse preparation of the unsigned release set
+      - name: Assemble and verify the unsigned release set
         run: |
           docker build --tag easytier-alpine-release - <<'DOCKERFILE'
           FROM alpine:3.25
           RUN apk add --no-cache python3
           DOCKERFILE
+          mkdir -p "$RUNNER_TEMP/alpine-output"
           docker run --rm --network none \
             -v "$PWD:/repo:ro" \
             -v "$RUNNER_TEMP/alpine-candidates:/candidates:ro" \
+            -v "$RUNNER_TEMP/alpine-output:/output" \
             -e EASYTIER_ALPINE_REVISION -e PYTHONDONTWRITEBYTECODE=1 \
             easytier-alpine-release sh -ec '
               python3 /repo/alpine_release.py "v2.7.2-$EASYTIER_ALPINE_REVISION" \
-                --candidates /candidates --dist /tmp/release
+                --candidates /candidates --dist /output/release
               python3 /repo/alpine_release.py "v2.7.2-$EASYTIER_ALPINE_REVISION" \
-                --verify --dist /tmp/release
+                --verify --dist /output/release
               for arch in x86_64 aarch64; do
                 package="easytier-2.7.2-r$EASYTIER_ALPINE_REVISION-$arch.apk"
-                cmp "/tmp/release/$package" "/candidates/easytier-alpine-$arch/$package"
+                cmp "/output/release/$package" "/candidates/easytier-alpine-$arch/$package"
               done
-            '
+            ' > "$RUNNER_TEMP/alpine-release-notes"
+          {
+            echo '### Planned release URLs and checksums (not published)'
+            echo '```text'
+            cat "$RUNNER_TEMP/alpine-release-notes"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: easytier-release-alpine-2.7.2-r${{ env.EASYTIER_ALPINE_REVISION }}
+          path: ${{ runner.temp }}/alpine-output/release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
