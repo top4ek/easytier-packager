@@ -103,11 +103,10 @@ jobs:
             easytier-alpine-release sh -ec '
               python3 /repo/alpine_release.py "v2.7.2-$EASYTIER_ALPINE_REVISION" \
                 --candidates /candidates --dist /tmp/release
-              cd /tmp/release
-              sha256sum -c SHA256SUMS
-              test "$(ls -1A | wc -l)" -eq 4
+              python3 /repo/alpine_release.py "v2.7.2-$EASYTIER_ALPINE_REVISION" \
+                --verify --dist /tmp/release
               for arch in x86_64 aarch64; do
                 package="easytier-2.7.2-r$EASYTIER_ALPINE_REVISION-$arch.apk"
-                cmp "$package" "/candidates/easytier-alpine-$arch/$package"
+                cmp "/tmp/release/$package" "/candidates/easytier-alpine-$arch/$package"
               done
             '

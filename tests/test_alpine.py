@@ -111,6 +111,53 @@ class TestAlpine(unittest.TestCase):
                     self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertIn(error, result.stderr)
 
+    def test_release_verification_requires_both_packages_and_combined_provenance(self):
+        x86 = "easytier-2.7.2-r2-x86_64.apk"
+        arm = "easytier-2.7.2-r2-aarch64.apk"
+        provenance = "provenance.txt"
+        commit = "a" * 40
+        digest = "sha256:" + "b" * 64
+        arm_asset = f"asset.easytier-linux-aarch64-v2.7.2.zip={digest}\n"
+        metadata = (
+            "tag=v2.7.2-2\nversion=2.7.2-r2\nupstream_tag=v2.7.2\n"
+            "upstream_repo=EasyTier/EasyTier\n"
+            "upstream_release=https://github.com/EasyTier/EasyTier/releases/tag/v2.7.2\n"
+            f"upstream_commit={commit}\nupstream_source=https://github.com/EasyTier/EasyTier/tree/{commit}\n"
+            f"asset.easytier-linux-x86_64-v2.7.2.zip={digest}\n{arm_asset}asset.SHA256SUMS={digest}\n"
+            f"license.EasyTier-LICENSE={digest}\nlicense.GPL-3.0={digest}\n"
+            f"license.NOTICE={digest}\nlicense.PACKAGER-LICENSE={digest}\n"
+        )
+        files = {x86: b"x86_64 fixture", arm: b"aarch64 fixture", provenance: metadata.encode()}
+        for case, entries, changed, tag, error in (
+            ("valid", files, None, "v2.7.2-2", None),
+            ("wrong revision", files, None, "v2.7.2-3", "unexpected release files"),
+            ("missing arm APK", {x86: files[x86], provenance: files[provenance]}, None, "v2.7.2-2", arm),
+            ("extra asset", files | {"extra": b""}, None, "v2.7.2-2", "extra="),
+            ("changed arm APK", files, arm, "v2.7.2-2", f"SHA-256 mismatch for {arm}"),
+            ("per-arch provenance", files | {provenance: metadata.replace(arm_asset, "").encode()}, None,
+             "v2.7.2-2", "provenance missing digest for asset.easytier-linux-aarch64-v2.7.2.zip"),
+            ("stale provenance", files | {provenance: metadata.replace("tag=v2.7.2-2", "tag=v2.7.2-1").encode()},
+             None, "v2.7.2-2", "provenance tag mismatch"),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                for name, data in entries.items():
+                    (root / name).write_bytes(data)
+                (root / "SHA256SUMS").write_text("".join(
+                    f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in entries.items()
+                ))
+                if changed:
+                    (root / changed).write_bytes(b"changed")
+                result = subprocess.run(
+                    [sys.executable, str(build.ROOT / "alpine_release.py"), tag, "--verify", "--dist", temp],
+                    capture_output=True, text=True,
+                )
+                if error is None:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(error, result.stderr)
+
     def test_rejects_wrong_arch_loader_and_truncated_program_headers(self):
         for data, reason in (
             (executable(machine=183), "x86_64"),

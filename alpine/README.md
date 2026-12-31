@@ -45,7 +45,15 @@ gh release create alpine-v2.7.2-r2 dist-alpine-release/* --draft --latest=false 
   --target "$source_sha" --title 'EasyTier 2.7.2-r2 for Alpine' --notes-file release-notes.txt
 ```
 
-Set `source_sha` to the tested commit and use the preparation output and successful CI run URL in `release-notes.txt`. For a different revision, use the tag printed by the tool. If the tag or a draft already exists, stop and inspect it; never replace a published asset. Before publishing, download the draft assets to a fresh directory, check the exact four names and compare their digests with the local set. Mark the release as **not latest**, then publish it from the draft. Re-download by the versioned URL and repeat digest verification after publication.
+Set `source_sha` to the tested commit and use the preparation output and successful CI run URL in `release-notes.txt`. For a different revision, use the tag printed by the tool. If the tag or a draft already exists, stop and inspect it; never replace a published asset.
+
+Before publishing, download the four draft assets to a fresh directory, excluding GitHub's automatically generated source archives. Verify the exact filenames, checksums and combined provenance with Python 3.11+ (no network, `apk` or root required):
+
+```sh
+python3 alpine_release.py v2.7.2-2 --verify --dist /path/to/downloaded-assets
+```
+
+Also compare the downloaded `SHA256SUMS` with the locally prepared one; the offline check establishes internal consistency, not authenticity. Mark the release as **not latest**, then publish it from the draft. Re-download by the versioned URLs and repeat both checks after publication.
 
 The `alpine-v…` tag is independent of scheduled `v…` router releases and does not change their expected assets or revision selection. A combined router/Alpine release would require the producer, verifier, publisher and expected artifact set to change together at the [#21 integration gate](https://github.com/top4ek/easytier-packager/issues/21).
 
