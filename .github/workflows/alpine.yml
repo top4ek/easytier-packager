@@ -9,7 +9,15 @@ permissions:
 
 jobs:
   alpine:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -17,8 +25,9 @@ jobs:
       - name: Fetch and verify official Alpine test inputs
         env:
           GH_TOKEN: ${{ github.token }}
+          ALPINE_ARCH: ${{ matrix.arch }}
         run: |
-          python3 -c 'from pathlib import Path; import build; build.download_upstream("v2.7.2", Path("alpine-test-upstream"), arches=("x86_64",))'
+          python3 -c 'from pathlib import Path; import os, build; build.download_upstream("v2.7.2", Path("alpine-test-upstream"), arches=(os.environ["ALPINE_ARCH"],))'
       - name: Test offline APK lifecycle on Alpine 3.24
         run: |
           docker build --tag easytier-alpine-test - <<'DOCKERFILE'
@@ -41,7 +50,7 @@ jobs:
             '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: easytier-alpine-x86_64
+          name: easytier-alpine-${{ matrix.arch }}
           path: ${{ runner.temp }}/alpine-output/candidate/
           if-no-files-found: error
           compression-level: 0

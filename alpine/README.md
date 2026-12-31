@@ -1,8 +1,8 @@
 # EasyTier on Alpine Linux
 
-The standalone APK installs both `easytier-core` and `easytier-cli`, an OpenRC service template, a configuration example and license/source notices. It is an unsigned APKv3 for **Alpine 3.24 x86_64** with `apk-tools` 3 and OpenRC 0.63.2 or newer. It does not need a glibc shim. The package creates the system user and group `easytier` and sets `/etc/easytier` to `root:easytier` mode `0750`. It does not create an instance, start a process or enable a service at boot.
+The standalone APK installs both `easytier-core` and `easytier-cli`, an OpenRC service template, a configuration example and license/source notices. It is an unsigned APKv3 for **Alpine 3.24 on x86_64 or aarch64** with `apk-tools` 3 and OpenRC 0.63.2 or newer. It does not need a glibc shim. The package creates the system user and group `easytier` and sets `/etc/easytier` to `root:easytier` mode `0750`. It does not create an instance, start a process or enable a service at boot.
 
-EasyTier v2.7.2 publishes a self-contained Linux x86_64 archive but no 32-bit Linux x86 archive. The upstream `app-*-release.apk` files are Android apps, not Alpine packages. No 32-bit `x86` or `aarch64` APK is produced.
+EasyTier v2.7.2 publishes self-contained Linux x86_64 and aarch64 archives but no 32-bit Linux x86 archive. The upstream `app-*-release.apk` files are Android apps, not Alpine packages. No 32-bit `x86` APK is produced.
 
 ## Build
 
@@ -10,13 +10,14 @@ From the repository root in an isolated Alpine builder, use Python 3.11+, `apk-t
 
 ```sh
 python3 alpine.py v2.7.2-2 --dist dist-alpine
+python3 alpine.py v2.7.2-2 --arch aarch64 --dist dist-alpine-aarch64
 ```
 
-This verifies the official release archive against GitHub release metadata and the upstream checksum manifest, records the source commit and rejects non-x86_64 or loader-dependent executables. For an offline build, pass `--upstream DIR` with an independently verified `easytier-linux-x86_64-v2.7.2.zip`, its official `SHA256SUMS`, and `UPSTREAM_COMMIT` containing the verified full commit ID. A local manifest is only as trustworthy as its source. Use a fresh output directory and keep the `apk-tools` version fixed when comparing reproducible builds.
+The default architecture is `x86_64`. The build verifies the official release archive against GitHub release metadata and the upstream checksum manifest, records the source commit and rejects executables that target the wrong architecture or require a loader. For an offline build, pass `--upstream DIR` with an independently verified `easytier-linux-<arch>-v2.7.2.zip`, its official `SHA256SUMS`, and `UPSTREAM_COMMIT` containing the verified full commit ID. A local manifest is only as trustworthy as its source. Use a fresh output directory and keep the `apk-tools` version fixed when comparing reproducible builds.
 
-This build writes only `easytier-<version>-r<revision>-x86_64.apk`, `provenance.txt` and `SHA256SUMS`. The scheduled Entware/UniFi publisher does not consume it. To publish Alpine alongside those packages, coordinate with [the release integration gate](https://github.com/top4ek/easytier-packager/issues/21): change the producer, verifier's exact expected set, publisher and download docs together, and add offline APK lifecycle verification to that gate.
+This build writes only `easytier-<version>-r<revision>-<arch>.apk`, `provenance.txt` and `SHA256SUMS`. The scheduled Entware/UniFi publisher does not consume it. To publish Alpine alongside those packages, coordinate with [the release integration gate](https://github.com/top4ek/easytier-packager/issues/21): change the producer, verifier's exact expected set, publisher and download docs together, and add offline APK lifecycle verification to that gate.
 
-To download a CI build without publishing a release, run **Alpine APK** from Actions on the repository's `main` branch, then download and extract `easytier-alpine-x86_64` from the successful run. The artifact contains the exact `2.7.2-r2` APK tested as an offline upgrade on Alpine 3.24, plus `provenance.txt` and `SHA256SUMS`. Pull requests also run this check; use a trusted `main` run for installation, not an unreviewed PR. The artifact expires after seven days.
+To download a CI build without publishing a release, run **Alpine APK** from Actions on the repository's `main` branch, then download and extract `easytier-alpine-x86_64` or `easytier-alpine-aarch64` for the target returned by `apk --print-arch`. Each artifact contains the exact `2.7.2-r2` APK tested as an offline upgrade on its native architecture, plus `provenance.txt` and `SHA256SUMS`. Pull requests also run this check; use a trusted `main` run for installation, not an unreviewed PR. The artifacts expire after seven days.
 
 ## Install offline and activate explicitly
 
@@ -24,7 +25,7 @@ No signing key is needed for manual installation. Transfer all three output file
 
 ```sh
 sha256sum -c SHA256SUMS &&
-  apk add --network=no --allow-untrusted ./easytier-2.7.2-r2-x86_64.apk &&
+  apk add --network=no --allow-untrusted "./easytier-2.7.2-r2-$(apk --print-arch).apk" &&
   easytier-core --version &&
   easytier-cli --version
 ```
